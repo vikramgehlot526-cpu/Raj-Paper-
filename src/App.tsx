@@ -10,6 +10,7 @@ import type {
 } from '../shared/types.ts';
 import { AlertsDrawer } from './components/AlertsDrawer.tsx';
 import { ExamGroupCard } from './components/ExamGroupCard.tsx';
+import { MobileBottomNav, type NavTab } from './components/MobileBottomNav.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
@@ -31,9 +32,11 @@ import {
 } from './lib/pwa.ts';
 import {
   hasNativeLocalNotifications,
+  isNativeAndroidApp,
   requestNativeNotificationPermission,
   sendNativeLocalNotification,
 } from './lib/native.ts';
+import { getLastClientSyncAt } from './lib/liveClientSync.ts';
 
 type ViewMode = 'BOTH' | 'RPSC' | 'RSSB';
 
@@ -130,7 +133,7 @@ export default function App() {
 
   // Check existing Web Push subscription status & deep links from push notification clicks
   useEffect(() => {
-    if (pushSupported) {
+    if (!nativeNotifSupported && isPushSupported()) {
       navigator.serviceWorker.ready
         .then((reg) => reg.pushManager.getSubscription())
         .then((sub) => setPushSubscribed(Boolean(sub)))
@@ -162,7 +165,34 @@ export default function App() {
         // Ignore invalid URL
       }
     }
-  }, [pushSupported]);
+  }, [nativeNotifSupported]);
+
+  // Silent 6-hour auto-sync inside standalone Android APK so new papers & alerts arrive automatically
+  useEffect(() => {
+    if (!isNativeAndroidApp()) return;
+    const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+    const lastSync = getLastClientSyncAt();
+    if (lastSync && Date.now() - Date.parse(lastSync) < SIX_HOURS_MS) return;
+
+    const timer = window.setTimeout(() => {
+      syncArchive()
+        .then(async (res) => {
+          if (res.added > 0) {
+            await Promise.all([loadArchive(), loadAlerts()]);
+            if (localStorage.getItem('rajpaper_native_notifs') === '1') {
+              await sendNativeLocalNotification({
+                title: `${res.added} New RPSC / RSSB Uploads`,
+                body: 'New Master Question Paper or Final Answer Key is ready to view inside RajPaper.',
+              });
+            }
+          }
+        })
+        .catch(() => {
+          // Silent background check; manual Sync button reports connectivity errors
+        });
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [loadArchive, loadAlerts]);
 
   useEffect(() => {
     if (!viewerDoc && !showUpload && !showAlerts) return;
@@ -460,7 +490,7 @@ export default function App() {
               type="button"
               onClick={handleOpenAlerts}
               aria-label="New paper alerts and push notifications"
-              className="relative inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
+              className="relative hidden md:inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
             >
               <Bell className="h-4 w-4" />
               {alerts.length > seenAlertsCount && (
@@ -476,7 +506,7 @@ export default function App() {
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#C9C0B2] bg-white px-2.5 sm:px-3 text-xs font-medium text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{syncing ? 'Syncing…' : 'Sync'}</span>
+              <span>{syncing ? 'Syncing…' : 'Sync'}</span>
             </button>
             <button
               type="button"
@@ -484,16 +514,16 @@ export default function App() {
                 setUError(null);
                 setShowUpload(true);
               }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#1B365D] px-2.5 sm:px-3 text-xs font-medium text-white hover:bg-[#142947] whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-md bg-[#1B365D] px-3 text-xs font-medium text-white hover:bg-[#142947] whitespace-nowrap shrink-0"
             >
               <Upload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Upload</span>
+              <span>Upload</span>
             </button>
           </div>
         </div>
       </header>
 
-      <main id="top" className="mx-auto max-w-[1280px] px-4 pt-6 pb-14 sm:px-6 sm:pt-7">
+      <main id="top" className="mx-auto max-w-[1280px] px-4 pt-6 pb-24 sm:px-6 sm:pt-7 md:pb-14">
         <div className="flex flex-col gap-1">
           <h1 className="font-display text-2xl font-medium leading-tight text-[#181C24] sm:text-3xl">
             RPSC &amp; RSSB Verified Papers &amp; Final Answer Keys
@@ -674,6 +704,30 @@ export default function App() {
       />
 
       <OfflineIndicator />
+
+      <MobileBottomNav
+        activeTab={
+          (showAlerts ? 'ALERTS' : showUpload ? 'UPLOAD' : viewMode) as NavTab
+        }
+        unreadAlerts={Math.max(0, alerts.length - seenAlertsCount)}
+        rpscCount={counts.rpscExams}
+        rssbCount={counts.rssbExams}
+        onSelectView={(mode) => {
+          setShowAlerts(false);
+          setShowUpload(false);
+          setViewMode(mode);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+        onOpenAlerts={() => {
+          setShowUpload(false);
+          handleOpenAlerts();
+        }}
+        onOpenUpload={() => {
+          setShowAlerts(false);
+          setUError(null);
+          setShowUpload(true);
+        }}
+      />
 
       {/* Optional Upload Modal */}
       {showUpload && (

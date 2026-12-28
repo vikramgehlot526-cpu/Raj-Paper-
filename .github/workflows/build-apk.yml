@@ -90,9 +90,9 @@ jobs:
             Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
 
             - Includes all 3,557+ verified official PDFs (works standalone on Android)
-            - In-app PDF viewer + direct PDF download support
+            - Built-in PDF.js viewer (loads official PDFs directly inside the app with zoom & page numbers)
+            - Direct standalone live sync from official RSSB/RPSC feeds with alerts & 6-hour auto-check
             - Native Android local notifications & brand color (`#1B365D`)
-            - Optional: set GitHub repository variable `APP_URL` to your published backend URL for live 30-min auto-sync & Web Push alerts.
           files: RajPaper.apk
           prerelease: false
           make_latest: true

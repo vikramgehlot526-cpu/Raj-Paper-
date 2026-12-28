@@ -6,6 +6,13 @@ import type {
   PairedPaper,
   UploadDocKind,
 } from '../../shared/types.ts';
+import {
+  getLastClientSyncAt,
+  loadLiveAlerts,
+  loadLiveExtras,
+  mergeExtrasIntoArchive,
+  runStandaloneOfficialSync,
+} from './liveClientSync.ts';
 
 const API_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) || '').replace(/\/+$/, '');
 
@@ -62,16 +69,22 @@ function filterArchiveClient(
 
 let cachedSnapshot: ArchiveResponse | null = null;
 
-async function fetchSnapshotArchive(params: {
-  q?: string;
-  pairedOnly?: boolean;
-}): Promise<ArchiveResponse> {
+async function fetchBaseSnapshot(): Promise<ArchiveResponse> {
   if (!cachedSnapshot) {
     const res = await fetch('/archive-snapshot.json');
     if (!res.ok) throw new Error('Could not load exam archive.');
     cachedSnapshot = (await res.json()) as ArchiveResponse;
   }
-  return filterArchiveClient(cachedSnapshot, params);
+  return cachedSnapshot;
+}
+
+async function fetchSnapshotArchive(params: {
+  q?: string;
+  pairedOnly?: boolean;
+}): Promise<ArchiveResponse> {
+  const base = await fetchBaseSnapshot();
+  const merged = mergeExtrasIntoArchive(base, loadLiveExtras());
+  return filterArchiveClient(merged, params);
 }
 
 export async function fetchArchive(params: {
@@ -92,20 +105,31 @@ export async function fetchArchive(params: {
       }
     }
   } catch {
-    // Fall through to bundled snapshot for standalone Android APK / offline mode
+    // Fall through to bundled snapshot + live synced extras for standalone Android APK
   }
   return fetchSnapshotArchive(params);
 }
 
 export async function syncArchive(): Promise<{ added: number; lastSyncedAt: string }> {
-  const res = await fetch(apiUrl('/api/archive/sync'), { method: 'POST' });
-  const ct = res.headers.get('content-type') || '';
-  if (!ct.includes('application/json')) {
-    throw new Error('Live sync requires connected backend URL (using bundled official archive).');
+  try {
+    const res = await fetch(apiUrl('/api/archive/sync'), { method: 'POST' });
+    const ct = res.headers.get('content-type') || '';
+    if (res.status !== 404 && res.status !== 405 && ct.includes('application/json')) {
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || 'Sync failed.');
+      return data;
+    }
+  } catch (err) {
+    // Only rethrow real HTTP errors from an actual JSON backend
+    if (err instanceof Error && err.message && !/fetch|network|json|abort/i.test(err.message)) {
+      throw err;
+    }
   }
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error || 'Sync failed.');
-  return data;
+
+  // Standalone Android APK / no-backend mode: sync directly from official-mirror feeds via CapacitorHttp
+  const base = await fetchBaseSnapshot();
+  const result = await runStandaloneOfficialSync(base);
+  return { added: result.added, lastSyncedAt: result.lastSyncedAt };
 }
 
 export async function uploadLocalPdf(input: {
@@ -147,13 +171,27 @@ export async function fetchNotifications(): Promise<NotificationsResponse> {
       return (await res.json()) as NotificationsResponse;
     }
   } catch {
-    // Fall back to bundled snapshot in standalone APK mode
+    // Fall back to bundled snapshot + live-synced alerts in standalone APK mode
   }
-  const snap = await fetch('/notifications-snapshot.json');
-  if (!snap.ok) {
-    return { items: [], subscriberCount: 0, lastCheckedAt: null };
+  const liveAlerts = loadLiveAlerts();
+  let snapItems: NotificationsResponse = { items: [], subscriberCount: 0, lastCheckedAt: null };
+  try {
+    const snap = await fetch('/notifications-snapshot.json');
+    if (snap.ok) snapItems = (await snap.json()) as NotificationsResponse;
+  } catch {
+    // Ignore
   }
-  return (await snap.json()) as NotificationsResponse;
+  const seen = new Set<string>();
+  const combined = [...liveAlerts, ...(snapItems.items || [])].filter((item) => {
+    if (seen.has(item.id)) return false;
+    seen.add(item.id);
+    return true;
+  });
+  return {
+    items: combined,
+    subscriberCount: snapItems.subscriberCount || 0,
+    lastCheckedAt: getLastClientSyncAt() || snapItems.lastCheckedAt,
+  };
 }
 
 export async function fetchVapidPublicKey(): Promise<string> {

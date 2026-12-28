@@ -1,5 +1,6 @@
 import { Bell, BellOff, BellRing, CheckCircle2, Download, Eye, RefreshCw, X } from 'lucide-react';
 import type { PaperNotification, ViewerDocument } from '../../shared/types.ts';
+import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
 
 interface AlertsDrawerProps {
   open: boolean;
@@ -216,6 +217,12 @@ export function AlertsDrawer({
                     </button>
                     <a
                       href={item.url}
+                      onClick={(e) => {
+                        if (isNativeAndroidApp()) {
+                          e.preventDefault();
+                          void openExternalUrl(item.url);
+                        }
+                      }}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex h-7 items-center gap-1 rounded border border-[#C9C0B2] bg-white px-2.5 text-[11px] font-medium text-[#181C24] hover:border-[#181C24]"

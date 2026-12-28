@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rajpaper-shell-v1';
+const CACHE_NAME = 'rajpaper-shell-v2';
 const APP_SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {
@@ -19,7 +19,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Network-first for API requests & navigations; stale-while-revalidate for static assets
+// Network-first for API requests, navigations, and JS/CSS bundles so app updates appear immediately
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -55,18 +55,15 @@ self.addEventListener('fetch', (event) => {
   }
 
   event.respondWith(
-    caches.match(request).then((cached) => {
-      const network = fetch(request)
-        .then((res) => {
-          if (res.ok) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => undefined);
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
+    fetch(request)
+      .then((res) => {
+        if (res.ok) {
+          const clone = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => undefined);
+        }
+        return res;
+      })
+      .catch(() => caches.match(request))
   );
 });
 

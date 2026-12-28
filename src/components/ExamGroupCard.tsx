@@ -2,6 +2,7 @@ import { CheckCircle2, ChevronDown, Download, Eye, FileText, Trash2 } from 'luci
 import { useMemo, useState } from 'react';
 import type { ExamGroup, PairedPaper, UploadDocKind, ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
+import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
 
 interface ExamGroupCardProps {
   group: ExamGroup;
@@ -216,6 +217,12 @@ export function ExamGroupCard({
         </button>
         <a
           href={isLocal ? `${url}?download=1` : url}
+          onClick={(e) => {
+            if (!isLocal && isNativeAndroidApp()) {
+              e.preventDefault();
+              void openExternalUrl(url);
+            }
+          }}
           target={isLocal ? undefined : '_blank'}
           rel={isLocal ? undefined : 'noopener noreferrer'}
           download={isLocal ? true : undefined}

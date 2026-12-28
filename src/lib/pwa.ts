@@ -78,7 +78,9 @@ export function useOnlineStatus(): boolean {
 export async function registerAppServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
-    return await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    void reg.update().catch(() => undefined);
+    return reg;
   } catch {
     return null;
   }
