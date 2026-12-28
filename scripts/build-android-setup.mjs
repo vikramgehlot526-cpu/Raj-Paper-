@@ -75,7 +75,25 @@ if (fs.existsSync(manifestPath)) {
   console.log('Patched AndroidManifest.xml permissions & notification metadata.');
 }
 
-// 2b. Write network_security_config.xml: keep cleartext OFF globally, permit public CA AIA intermediate cert fetches (RFC 5280)
+// 2b. Bundle verified official CA certificates for *.rajasthan.gov.in (RPSC/RSSB)
+//     Root: DigiCert TLS RSA4096 Root G5 | Intermediate: RapidSSL G5 TLS RSA4096 SHA384 2022 CA1
+const rawDir = path.join(androidRes, 'raw');
+fs.mkdirSync(rawDir, { recursive: true });
+const bundledCertMap = [
+  ['digicert_tls_rsa4096_root_g5.pem', 'digicert_root_g5.pem'],
+  ['rapidssl_g5_tls_rsa4096_sha384_2022_ca1.pem', 'rapidssl_g5_ca1.pem'],
+];
+let copiedCertCount = 0;
+for (const [srcName, dstName] of bundledCertMap) {
+  const srcPath = path.join(rootDir, 'scripts', 'certs', srcName);
+  if (fs.existsSync(srcPath)) {
+    fs.copyFileSync(srcPath, path.join(rawDir, dstName));
+    copiedCertCount++;
+  }
+}
+console.log(`Bundled ${copiedCertCount} verified DigiCert/RapidSSL G5 CA certificates into res/raw/.`);
+
+// 2c. Write network_security_config.xml: keep cleartext OFF globally, trust verified DigiCert G5 chain for rajasthan.gov.in, permit public CA AIA cert fetches
 const xmlDir = path.join(androidRes, 'xml');
 fs.mkdirSync(xmlDir, { recursive: true });
 fs.writeFileSync(
@@ -87,7 +105,16 @@ fs.writeFileSync(
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-    <!-- Public CA AIA intermediate certificate distribution endpoints (public .crt/.cer/.p7c only, validated via PKIX to system root) -->
+    <!-- Official Rajasthan board portals (*.rajasthan.gov.in): system roots + verified DigiCert G5 / RapidSSL G5 chain -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">rajasthan.gov.in</domain>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="@raw/digicert_root_g5" />
+            <certificates src="@raw/rapidssl_g5_ca1" />
+        </trust-anchors>
+    </domain-config>
+    <!-- Public CA AIA intermediate certificate distribution endpoints (public .crt/.cer/.p7c only, validated via PKIX to trusted root) -->
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="true">sectigo.com</domain>
         <domain includeSubdomains="true">comodoca.com</domain>
@@ -109,7 +136,7 @@ fs.writeFileSync(
 `,
   'utf8'
 );
-console.log('Generated res/xml/network_security_config.xml with strict base trust + CA AIA endpoints.');
+console.log('Generated res/xml/network_security_config.xml with DigiCert G5 anchors for rajasthan.gov.in.');
 
 // 3. Configure brand color (#051A4B matching the royal navy RP crest) safely
 const valuesDir = path.join(androidRes, 'values');
@@ -563,6 +590,75 @@ public class MainActivity extends BridgeActivity {
             this.aiaSocketFactory = buildAiaSocketFactory();
         }
 
+        private static final String[] BUNDLED_RAW_CERTS = new String[] {
+            "digicert_root_g5",
+            "rapidssl_g5_ca1"
+        };
+
+        private boolean isSelfSignedCert(X509Certificate cert) {
+            try {
+                if (!cert.getSubjectX500Principal().equals(cert.getIssuerX500Principal())) {
+                    return false;
+                }
+                cert.verify(cert.getPublicKey());
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        private List<X509Certificate> loadBundledRawCerts() {
+            List<X509Certificate> out = new ArrayList<>();
+            try {
+                CertificateFactory cf = CertificateFactory.getInstance("X.509");
+                for (String rawName : BUNDLED_RAW_CERTS) {
+                    int resId = context.getResources().getIdentifier(rawName, "raw", context.getPackageName());
+                    if (resId == 0) continue;
+                    try (InputStream is = context.getResources().openRawResource(resId)) {
+                        Collection<? extends Certificate> parsed = cf.generateCertificates(is);
+                        for (Certificate pc : parsed) {
+                            if (pc instanceof X509Certificate) {
+                                out.add((X509Certificate) pc);
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Continue loading remaining bundled certificates
+                    }
+                }
+            } catch (Exception ignored) {}
+            return out;
+        }
+
+        private void verifyChainWithPkix(
+            X509Certificate[] chain,
+            Set<TrustAnchor> anchors,
+            List<X509Certificate> intermediates
+        ) throws Exception {
+            List<Certificate> all = new ArrayList<>();
+            for (X509Certificate c : chain) all.add(c);
+            all.addAll(intermediates);
+            X509CertSelector selector = new X509CertSelector();
+            selector.setCertificate(chain[0]);
+            PKIXBuilderParameters params = new PKIXBuilderParameters(anchors, selector);
+            params.setRevocationEnabled(false);
+            CertStore store = CertStore.getInstance("Collection", new CollectionCertStoreParameters(all));
+            params.addCertStore(store);
+            CertPathBuilder.getInstance("PKIX").build(params);
+        }
+
+        private String extractCommonName(X509Certificate cert) {
+            try {
+                String dn = cert.getIssuerX500Principal().getName();
+                int idx = dn.indexOf("CN=");
+                if (idx < 0) return dn;
+                String tail = dn.substring(idx + 3);
+                int comma = tail.indexOf(',');
+                return comma > 0 ? tail.substring(0, comma).trim() : tail.trim();
+            } catch (Exception e) {
+                return "unknown CA";
+            }
+        }
+
         private SSLSocketFactory buildAiaSocketFactory() {
             try {
                 TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
@@ -576,10 +672,24 @@ public class MainActivity extends BridgeActivity {
                 }
                 if (sysTm == null) return null;
                 final X509TrustManager defaultTm = sysTm;
-                final Set<TrustAnchor> systemAnchors = new HashSet<>();
+                final Set<TrustAnchor> allAnchors = new HashSet<>();
+                final List<X509Certificate> acceptedList = new ArrayList<>();
                 for (X509Certificate root : defaultTm.getAcceptedIssuers()) {
-                    systemAnchors.add(new TrustAnchor(root, null));
+                    allAnchors.add(new TrustAnchor(root, null));
+                    acceptedList.add(root);
                 }
+
+                // Load verified DigiCert TLS RSA4096 Root G5 + RapidSSL G5 CA1 bundled in res/raw/
+                final List<X509Certificate> bundledIntermediates = new ArrayList<>();
+                for (X509Certificate bundled : loadBundledRawCerts()) {
+                    if (isSelfSignedCert(bundled)) {
+                        allAnchors.add(new TrustAnchor(bundled, null));
+                        acceptedList.add(bundled);
+                    } else {
+                        bundledIntermediates.add(bundled);
+                    }
+                }
+                final X509Certificate[] acceptedArr = acceptedList.toArray(new X509Certificate[0]);
 
                 X509TrustManager aiaTm = new X509TrustManager() {
                     @Override
@@ -589,37 +699,49 @@ public class MainActivity extends BridgeActivity {
 
                     @Override
                     public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        // 1) Fast path: system trust store accepts chain directly
                         try {
                             defaultTm.checkServerTrusted(chain, authType);
                             return;
                         } catch (CertificateException initialErr) {
-                            if (chain == null || chain.length == 0 || systemAnchors.isEmpty()) {
+                            if (chain == null || chain.length == 0 || allAnchors.isEmpty()) {
                                 throw initialErr;
                             }
+                            // 2) Instant offline path: verify against system roots + bundled DigiCert G5 root & RapidSSL G5 intermediate
+                            Exception bundledErr = null;
+                            try {
+                                verifyChainWithPkix(chain, allAnchors, bundledIntermediates);
+                                return;
+                            } catch (Exception e) {
+                                bundledErr = e;
+                            }
+                            // 3) Dynamic AIA fallback if server rotates to a new intermediate CA
                             try {
                                 List<X509Certificate> extras = fetchAiaIntermediates(chain);
-                                if (extras.isEmpty()) {
-                                    throw initialErr;
+                                if (!extras.isEmpty()) {
+                                    List<X509Certificate> combined = new ArrayList<>(bundledIntermediates);
+                                    combined.addAll(extras);
+                                    verifyChainWithPkix(chain, allAnchors, combined);
+                                    return;
                                 }
-                                List<Certificate> all = new ArrayList<>();
-                                for (X509Certificate c : chain) all.add(c);
-                                all.addAll(extras);
-                                X509CertSelector selector = new X509CertSelector();
-                                selector.setCertificate(chain[0]);
-                                PKIXBuilderParameters params = new PKIXBuilderParameters(systemAnchors, selector);
-                                params.setRevocationEnabled(false);
-                                CertStore store = CertStore.getInstance("Collection", new CollectionCertStoreParameters(all));
-                                params.addCertStore(store);
-                                CertPathBuilder.getInstance("PKIX").build(params);
-                            } catch (Exception verifyErr) {
-                                throw initialErr;
+                            } catch (Exception aiaErr) {
+                                String detail = "CA: " + extractCommonName(chain[0]);
+                                if (aiaErr.getMessage() != null && !aiaErr.getMessage().isEmpty()) {
+                                    detail = detail + " | " + aiaErr.getMessage();
+                                }
+                                throw new CertificateException("SSL chain verify failed (" + detail + ")", aiaErr);
                             }
+                            String fallbackDetail = "CA: " + extractCommonName(chain[0]);
+                            if (bundledErr != null && bundledErr.getMessage() != null && !bundledErr.getMessage().isEmpty()) {
+                                fallbackDetail = fallbackDetail + " | " + bundledErr.getMessage();
+                            }
+                            throw new CertificateException("SSL chain verify failed (" + fallbackDetail + ")", bundledErr != null ? bundledErr : initialErr);
                         }
                     }
 
                     @Override
                     public X509Certificate[] getAcceptedIssuers() {
-                        return defaultTm.getAcceptedIssuers();
+                        return acceptedArr;
                     }
                 };
 
@@ -730,19 +852,27 @@ public class MainActivity extends BridgeActivity {
         }
 
         private String friendlyError(Exception e, String host) {
-            if (e == null) return "Server abhi busy hai. Retry ya In-App Browser se kholein.";
+            if (e == null) return "Server abhi busy hai. Retry karein.";
             String msg = e.getMessage() != null ? e.getMessage() : "";
             String low = msg.toLowerCase();
             if (e instanceof SSLHandshakeException || low.contains("certpath") || low.contains("trust anchor") || low.contains("ssl")) {
-                return host + " SSL chain incomplete hai - niche In-App Browser se seedha app me kholein.";
+                String caHint = "";
+                int caIdx = msg.indexOf("CA: ");
+                if (caIdx >= 0) {
+                    int end = msg.indexOf(" | ", caIdx);
+                    if (end < 0) end = msg.indexOf(")", caIdx);
+                    if (end < 0) end = msg.length();
+                    caHint = " [" + msg.substring(caIdx, Math.min(end, caIdx + 48)).trim() + "]";
+                }
+                return host + " SSL verify fail hua" + caHint + ". Retry karein ya updated APK install karein.";
             }
             if (e instanceof SocketTimeoutException || low.contains("failed to connect") || low.contains("timed out") || low.contains("timeout")) {
-                return host + " server abhi slow/unreachable hai (5G/network issue). Retry ya In-App Browser try karein.";
+                return host + " server abhi slow/unreachable hai (5G/network issue). Retry karein.";
             }
             if (low.contains("unknownhost") || low.contains("unable to resolve host")) {
                 return "Internet connection check karein ya DNS error hai.";
             }
-            return msg.isEmpty() ? "PDF load nahi ho paya. Retry ya In-App Browser try karein." : msg;
+            return msg.isEmpty() ? "PDF load nahi ho paya. Retry karein." : msg;
         }
 
         private boolean isAllowedUrl(String rawUrl) {
