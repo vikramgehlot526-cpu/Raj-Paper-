@@ -1,0 +1,6 @@
+{
+  "name": "RajPaper Archive",
+  "description": "Automated Rajasthan RSSB and RPSC master question papers and final answer keys archive with live AI discovery and direct official portal redirects.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

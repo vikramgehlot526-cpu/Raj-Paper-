@@ -1,0 +1,98 @@
+name: build-apk
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: build-apk
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure pre-installed Android SDK
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Install dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7 @capacitor/browser@7
+
+      - name: Build web bundle
+        env:
+          VITE_API_BASE: ${{ vars.APP_URL }}
+        run: |
+          npx tsx scripts/export-snapshot.ts || true
+          npm run build
+
+      - name: Add and sync Capacitor Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Configure manifest, icons, and brand color
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          node scripts/build-android-setup.mjs
+          npx cap copy android
+
+      - name: Build RajPaper APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../RajPaper.apk
+          ls -lh ../RajPaper.apk
+
+      - name: Upload RajPaper APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RajPaper-APK
+          path: RajPaper.apk
+          retention-days: 30
+
+      - name: Publish RajPaper.apk to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: RajPaper Archive Android APK (Latest)
+          body: |
+            Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
+
+            - Includes all 3,557+ verified official PDFs (works standalone on Android)
+            - In-app PDF viewer + direct PDF download support
+            - Native Android local notifications & brand color (`#1B365D`)
+            - Optional: set GitHub repository variable `APP_URL` to your published backend URL for live 30-min auto-sync & Web Push alerts.
+          files: RajPaper.apk
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

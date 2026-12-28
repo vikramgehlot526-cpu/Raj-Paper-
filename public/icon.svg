@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="108" fill="#1B365D"/>
+  <!-- Warm paper sheet -->
+  <path d="M132 96 h184 l64 64 v256 a20 20 0 0 1 -20 20 H132 a20 20 0 0 1 -20 -20 V116 a20 20 0 0 1 20 -20 z" fill="#F9F7F3"/>
+  <!-- Folded corner -->
+  <path d="M316 96 v44 a20 20 0 0 0 20 20 h44 z" fill="#DDD5C7"/>
+  <!-- Terracotta RSSB/RPSC accent stripe -->
+  <rect x="112" y="96" width="24" height="340" rx="10" fill="#9A4B26"/>
+  <!-- Document lines -->
+  <rect x="168" y="180" width="160" height="20" rx="10" fill="#1B365D"/>
+  <rect x="168" y="226" width="180" height="16" rx="8" fill="#9FA8B6"/>
+  <rect x="168" y="264" width="150" height="16" rx="8" fill="#9FA8B6"/>
+  <rect x="168" y="302" width="112" height="16" rx="8" fill="#9FA8B6"/>
+  <!-- Verified Final Answer Key seal -->
+  <circle cx="332" cy="346" r="54" fill="#1C5A3C"/>
+  <path d="M306 346 l18 18 l36 -38" fill="none" stroke="#F9F7F3" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

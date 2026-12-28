@@ -1,0 +1,841 @@
+import { Bell, CheckCircle2, RefreshCw, Search, Upload, X } from 'lucide-react';
+import { FormEvent, useCallback, useEffect, useState } from 'react';
+import type {
+  ArchiveResponse,
+  BoardType,
+  ExamGroup,
+  PaperNotification,
+  UploadDocKind,
+  ViewerDocument,
+} from '../shared/types.ts';
+import { AlertsDrawer } from './components/AlertsDrawer.tsx';
+import { ExamGroupCard } from './components/ExamGroupCard.tsx';
+import { OfflineIndicator } from './components/OfflineIndicator.tsx';
+import { PdfViewerModal } from './components/PdfViewerModal.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import {
+  deleteLocalPdf,
+  fetchArchive,
+  fetchNotifications,
+  fetchVapidPublicKey,
+  sendTestPush,
+  subscribePush,
+  syncArchive,
+  unsubscribePush,
+  uploadLocalPdf,
+} from './lib/api.ts';
+import {
+  isPushSupported,
+  registerAppServiceWorker,
+  urlBase64ToUint8Array,
+} from './lib/pwa.ts';
+import {
+  hasNativeLocalNotifications,
+  requestNativeNotificationPermission,
+  sendNativeLocalNotification,
+} from './lib/native.ts';
+
+type ViewMode = 'BOTH' | 'RPSC' | 'RSSB';
+
+export default function App() {
+  const [data, setData] = useState<ArchiveResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [viewMode, setViewMode] = useState<ViewMode>('BOTH');
+  const [pairedOnly, setPairedOnly] = useState(false);
+  const [search, setSearch] = useState('');
+  const [syncing, setSyncing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [viewerDoc, setViewerDoc] = useState<ViewerDocument | null>(null);
+
+  // Alerts & Web Push state
+  const [showAlerts, setShowAlerts] = useState(false);
+  const [alerts, setAlerts] = useState<PaperNotification[]>([]);
+  const [alertsCheckedAt, setAlertsCheckedAt] = useState<string | null>(null);
+  const [subscriberCount, setSubscriberCount] = useState(0);
+  const [seenAlertsCount, setSeenAlertsCount] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('rajpaper_seen_alerts') || '0');
+    return Number.isFinite(raw) ? raw : 0;
+  });
+  const [nativeNotifSupported] = useState(() => hasNativeLocalNotifications());
+  const [pushSupported] = useState(() => hasNativeLocalNotifications() || isPushSupported());
+  const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    hasNativeLocalNotifications()
+      ? 'default'
+      : isPushSupported()
+        ? Notification.permission
+        : 'unsupported'
+  );
+  const [pushSubscribed, setPushSubscribed] = useState(() =>
+    hasNativeLocalNotifications()
+      ? localStorage.getItem('rajpaper_native_notifs') === '1'
+      : false
+  );
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
+
+  // Upload modal state
+  const [showUpload, setShowUpload] = useState(false);
+  const [uBoard, setUBoard] = useState<BoardType>('RPSC');
+  const [uExam, setUExam] = useState('');
+  const [uLabel, setULabel] = useState('');
+  const [uCode, setUCode] = useState('');
+  const [uYear, setUYear] = useState('2026');
+  const [uKind, setUKind] = useState<UploadDocKind>('final');
+  const [uFile, setUFile] = useState<File | null>(null);
+  const [uError, setUError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+
+  const loadArchive = useCallback(async () => {
+    setError(null);
+    try {
+      const res = await fetchArchive({ q: search, pairedOnly });
+      setData(res);
+      // Expand first 2 exam groups of each section by default once loaded
+      setExpandedKeys((prev) => {
+        if (Object.keys(prev).length > 0) return prev;
+        const next: Record<string, boolean> = {};
+        for (const g of res.rpsc.slice(0, 2)) next[g.examKey] = true;
+        for (const g of res.rssb.slice(0, 3)) next[g.examKey] = true;
+        return next;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load archive.');
+    } finally {
+      setLoading(false);
+    }
+  }, [search, pairedOnly]);
+
+  useEffect(() => {
+    const t = window.setTimeout(loadArchive, search ? 150 : 0);
+    return () => window.clearTimeout(t);
+  }, [loadArchive, search]);
+
+  const loadAlerts = useCallback(async () => {
+    try {
+      const res = await fetchNotifications();
+      setAlerts(res.items);
+      setAlertsCheckedAt(res.lastCheckedAt);
+      setSubscriberCount(res.subscriberCount);
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAlerts();
+  }, [loadAlerts]);
+
+  // Check existing Web Push subscription status & deep links from push notification clicks
+  useEffect(() => {
+    if (pushSupported) {
+      navigator.serviceWorker.ready
+        .then((reg) => reg.pushManager.getSubscription())
+        .then((sub) => setPushSubscribed(Boolean(sub)))
+        .catch(() => undefined);
+    }
+
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get('openAlerts') === '1') {
+      setShowAlerts(true);
+    }
+    const viewPdfUrl = sp.get('viewPdf');
+    if (viewPdfUrl) {
+      try {
+        const parsed = new URL(viewPdfUrl);
+        const host = parsed.hostname.toLowerCase();
+        const trusted =
+          parsed.protocol === 'https:' &&
+          (host.endsWith('.rajasthan.gov.in') || host === 'www.educationindialive.com');
+        if (trusted) {
+          setViewerDoc({
+            title: 'Official PDF Document',
+            subtitle: 'From alert notification',
+            board: host.includes('rpsc') ? 'RPSC' : 'RSSB',
+            docKind: 'qp',
+            url: parsed.href,
+          });
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    }
+  }, [pushSupported]);
+
+  useEffect(() => {
+    if (!viewerDoc && !showUpload && !showAlerts) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setViewerDoc(null);
+        setShowUpload(false);
+        setShowAlerts(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [viewerDoc, showUpload, showAlerts]);
+
+  const handleOpenAlerts = () => {
+    setShowAlerts(true);
+    setPushMessage(null);
+    setSeenAlertsCount(alerts.length);
+    localStorage.setItem('rajpaper_seen_alerts', String(alerts.length));
+    void loadAlerts();
+  };
+
+  const handleTogglePush = async () => {
+    if (!pushSupported || pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      if (nativeNotifSupported) {
+        if (pushSubscribed) {
+          localStorage.setItem('rajpaper_native_notifs', '0');
+          setPushSubscribed(false);
+          setPushMessage('Notifications turned off on this Android device.');
+          return;
+        }
+        const perm = await requestNativeNotificationPermission();
+        setPushPermission(perm);
+        if (perm !== 'granted') {
+          setPushMessage('Notification permission denied. Please enable it in Android App Settings.');
+          return;
+        }
+        localStorage.setItem('rajpaper_native_notifs', '1');
+        setPushSubscribed(true);
+        setPushMessage('Android alerts enabled! Tap Send Test Notification to verify.');
+        return;
+      }
+
+      const reg = (await registerAppServiceWorker()) || (await navigator.serviceWorker.ready);
+      const existing = await reg.pushManager.getSubscription();
+
+      if (existing) {
+        await unsubscribePush(existing.endpoint).catch(() => undefined);
+        await existing.unsubscribe();
+        setPushSubscribed(false);
+        setPushMessage('Push alerts turned off for this device.');
+        await loadAlerts();
+        return;
+      }
+
+      const permission = await Notification.requestPermission();
+      setPushPermission(permission);
+      if (permission !== 'granted') {
+        setPushMessage('Notification permission denied. Please allow notifications in browser settings.');
+        return;
+      }
+
+      const publicKey = await fetchVapidPublicKey();
+      const sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+      const result = await subscribePush(sub.toJSON());
+      setPushSubscribed(true);
+      setSubscriberCount(result.subscriberCount);
+      setPushMessage('Push alerts enabled! You will be notified on new official RPSC/RSSB uploads.');
+    } catch (err) {
+      setPushMessage(err instanceof Error ? err.message : 'Could not update push notifications.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (!pushSupported || pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      if (nativeNotifSupported) {
+        const ok = await sendNativeLocalNotification({
+          title: 'RajPaper Alerts Active',
+          body: 'New RPSC & RSSB Master Question Papers and Final Answer Keys will notify you here.',
+        });
+        setPushMessage(
+          ok
+            ? 'Test notification sent! Check your Android notification bar.'
+            : 'Please allow notification permission in Android App Settings.'
+        );
+        return;
+      }
+
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      const res = await sendTestPush(sub?.endpoint);
+      setPushMessage(
+        res.sent > 0
+          ? 'Test notification sent! Check your phone/browser notification tray.'
+          : 'No active subscription found. Try enabling alerts again.'
+      );
+    } catch (err) {
+      setPushMessage(err instanceof Error ? err.message : 'Failed to send test alert.');
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setNotice(null);
+    try {
+      const res = await syncArchive();
+      setNotice(
+        res.added > 0
+          ? `Synced ${res.added} new official paper/key entries.`
+          : 'All official RPSC & RSSB entries are up to date.'
+      );
+      if (nativeNotifSupported && pushSubscribed && res.added > 0) {
+        await sendNativeLocalNotification({
+          title: `${res.added} New RPSC / RSSB Uploads`,
+          body: 'New Master Question Paper or Final Answer Key is ready to view inside RajPaper.',
+        });
+      }
+      await Promise.all([loadArchive(), loadAlerts()]);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Sync failed.');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleUploadSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!uFile) {
+      setUError('Please pick a PDF file.');
+      return;
+    }
+    setUError(null);
+    setUploading(true);
+    try {
+      const created = await uploadLocalPdf({
+        board: uBoard,
+        examName: uExam,
+        paperLabel: uLabel,
+        paperCode: uCode,
+        year: parseInt(uYear, 10) || 2026,
+        docKind: uKind,
+        file: uFile,
+      });
+      setExpandedKeys((prev) => ({
+        ...prev,
+        [`${created.board}::${created.familyName}`]: true,
+      }));
+      setUExam('');
+      setULabel('');
+      setUCode('');
+      setUFile(null);
+      setShowUpload(false);
+      setNotice('PDF saved inside its exam group.');
+      await loadArchive();
+    } catch (err) {
+      setUError(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDeleteLocal = async (id: string) => {
+    try {
+      await deleteLocalPdf(id);
+      setNotice('Uploaded PDF removed.');
+      await loadArchive();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Could not delete.');
+    }
+  };
+
+  const toggleExam = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const rpscGroups = data?.rpsc ?? [];
+  const rssbGroups = data?.rssb ?? [];
+  const counts = data?.counts ?? {
+    rpscExams: 0,
+    rpscRows: 0,
+    rpscPairedFinal: 0,
+    rpscFiles: 0,
+    rssbExams: 0,
+    rssbRows: 0,
+    rssbPairedFinal: 0,
+    rssbFiles: 0,
+    totalFiles: 0,
+  };
+
+  const isSearching = search.trim().length > 0;
+
+  const renderSection = (
+    board: BoardType,
+    heading: string,
+    subtitle: string,
+    groups: ExamGroup[],
+    stats: { exams: number; matched: number; files: number }
+  ) => {
+    const isRpsc = board === 'RPSC';
+    const borderTop = isRpsc ? 'border-t-[#1B365D]' : 'border-t-[#9A4B26]';
+    const labelColor = isRpsc ? 'text-[#1B365D]' : 'text-[#9A4B26]';
+    const badgeBg = isRpsc ? 'bg-[#1B365D]/10 text-[#1B365D]' : 'bg-[#9A4B26]/10 text-[#9A4B26]';
+
+    return (
+      <section
+        aria-label={`${board} Section`}
+        className={`flex flex-col rounded-xl border border-[#E3DDD3] border-t-4 ${borderTop} bg-[#F5F2EC]/70 p-4 sm:p-5`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2 pb-3.5 border-b border-[#E3DDD3]">
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className={`font-display text-2xl font-semibold tracking-tight ${labelColor}`}>
+                {heading}
+              </h2>
+              <span className={`rounded px-2 py-0.5 text-[11px] font-semibold ${badgeBg}`}>
+                {groups.length} Exam{groups.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-[#555E6B]">{subtitle}</p>
+          </div>
+          <div className="text-right text-[11px] text-[#555E6B] tabular-nums">
+            <div className="font-semibold text-[#1C5A3C]">{stats.matched} matched pairs</div>
+            <div>{stats.files} official PDFs</div>
+          </div>
+        </div>
+
+        <div className="mt-3.5 space-y-2.5">
+          {loading ? (
+            [0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="space-y-2 rounded-lg border border-[#E3DDD3] bg-white px-4 py-4"
+              >
+                <div className="h-3 w-32 animate-pulse rounded bg-[#F2EFE9]" />
+                <div className="h-4 w-3/4 animate-pulse rounded bg-[#F2EFE9]" />
+              </div>
+            ))
+          ) : groups.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-[#C9C0B2] bg-white px-4 py-8 text-center text-xs text-[#6E7684]">
+              No matching {board} exam found for current filter.
+            </div>
+          ) : (
+            groups.map((group) => (
+              <ExamGroupCard
+                key={group.examKey}
+                group={group}
+                expanded={isSearching ? true : Boolean(expandedKeys[group.examKey])}
+                onToggle={() => toggleExam(group.examKey)}
+                onViewPdf={setViewerDoc}
+                onDeleteLocal={handleDeleteLocal}
+              />
+            ))
+          )}
+        </div>
+      </section>
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F9F7F3] text-[#181C24]">
+      {/* Sticky Minimal Header */}
+      <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3]/95 backdrop-blur-sm">
+        <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setViewMode('BOTH');
+              setSearch('');
+              setPairedOnly(false);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            className="font-display text-lg font-semibold tracking-tight text-[#181C24] whitespace-nowrap shrink-0"
+          >
+            RajPaper Archive
+          </a>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={handleOpenAlerts}
+              aria-label="New paper alerts and push notifications"
+              className="relative inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
+            >
+              <Bell className="h-4 w-4" />
+              {alerts.length > seenAlertsCount && (
+                <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#9A4B26] px-1 text-[9px] font-bold text-white">
+                  {Math.min(99, alerts.length - seenAlertsCount)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={handleSync}
+              disabled={syncing}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#C9C0B2] bg-white px-2.5 sm:px-3 text-xs font-medium text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">{syncing ? 'Syncing…' : 'Sync'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUError(null);
+                setShowUpload(true);
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#1B365D] px-2.5 sm:px-3 text-xs font-medium text-white hover:bg-[#142947] whitespace-nowrap shrink-0"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Upload</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main id="top" className="mx-auto max-w-[1280px] px-4 pt-6 pb-14 sm:px-6 sm:pt-7">
+        <div className="flex flex-col gap-1">
+          <h1 className="font-display text-2xl font-medium leading-tight text-[#181C24] sm:text-3xl">
+            RPSC &amp; RSSB Verified Papers &amp; Final Answer Keys
+          </h1>
+          <p className="text-sm text-[#555E6B]">
+            {counts.totalFiles.toLocaleString()} verified PDFs grouped by exam &amp; year (e.g. CET
+            2022, 2024, 2026) — Master Paper, Paper Code &amp; Final Answer Key together.
+          </p>
+        </div>
+
+        {/* Search + Section Switch + Matched Filter */}
+        <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-center">
+          <div className="relative flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#6E7684]" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search exam, year, or paper code (e.g. CET 2024, A15, 134A, D347, RAS, SI)..."
+              aria-label="Search exams and paper codes"
+              className="h-11 w-full rounded-md border border-[#C9C0B2] bg-white pr-10 pl-10 text-sm text-[#181C24] placeholder:text-[#6E7684] focus:border-[#1B365D] focus:outline-none"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-[#6E7684] hover:text-[#181C24]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              role="tablist"
+              aria-label="Board sections"
+              className="inline-flex rounded-md border border-[#E3DDD3] bg-[#F2EFE9] p-0.5"
+            >
+              {(
+                [
+                  { id: 'BOTH', label: 'Both Boards' },
+                  { id: 'RPSC', label: `RPSC (${counts.rpscExams})` },
+                  { id: 'RSSB', label: `RSSB (${counts.rssbExams})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={viewMode === tab.id}
+                  onClick={() => setViewMode(tab.id)}
+                  className={`h-9 rounded px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                    viewMode === tab.id
+                      ? 'bg-[#181C24] text-white'
+                      : 'text-[#555E6B] hover:text-[#181C24]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPairedOnly((v) => !v)}
+              aria-pressed={pairedOnly}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                pairedOnly
+                  ? 'border-[#1C5A3C] bg-[#1C5A3C] text-white'
+                  : 'border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1C5A3C]'
+              }`}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>Matched Pairs Only</span>
+            </button>
+          </div>
+        </div>
+
+        {notice && (
+          <div
+            role="status"
+            className="mt-3 flex items-center justify-between gap-3 rounded-md border border-[#E3DDD3] bg-white px-3.5 py-2.5 text-xs text-[#181C24]"
+          >
+            <span>{notice}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss"
+              className="text-[#6E7684] hover:text-[#181C24]"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <div className="mt-4 rounded-lg border border-[#9A4B26]/30 bg-white px-4 py-6 text-center">
+            <p className="text-sm text-[#9A4B26]">{error}</p>
+            <button
+              type="button"
+              onClick={loadArchive}
+              className="mt-3 inline-flex h-9 items-center rounded-md bg-[#1B365D] px-4 text-xs font-medium text-white"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* TWO SECTIONS: RPSC & RSSB */}
+        <div
+          className={`mt-5 grid gap-5 items-start ${
+            viewMode === 'BOTH' ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'
+          }`}
+        >
+          {(viewMode === 'BOTH' || viewMode === 'RPSC') &&
+            renderSection(
+              'RPSC',
+              'RPSC Section',
+              'Rajasthan Public Service Commission — rpsc.rajasthan.gov.in',
+              rpscGroups,
+              {
+                exams: counts.rpscExams,
+                matched: counts.rpscPairedFinal,
+                files: counts.rpscFiles,
+              }
+            )}
+
+          {(viewMode === 'BOTH' || viewMode === 'RSSB') &&
+            renderSection(
+              'RSSB',
+              'RSSB Section',
+              'Rajasthan Staff Selection Board — rssb.rajasthan.gov.in',
+              rssbGroups,
+              {
+                exams: counts.rssbExams,
+                matched: counts.rssbPairedFinal,
+                files: counts.rssbFiles,
+              }
+            )}
+        </div>
+
+        <footer className="mt-8 border-t border-[#E3DDD3] pt-5 text-xs leading-relaxed text-[#6E7684]">
+          <p>
+            Every Master Paper, Model/Provisional Key, and Final Answer Key link points directly to
+            its official <span className="font-mono">.pdf</span> file on{' '}
+            <span className="font-mono">rpsc.rajasthan.gov.in</span> or{' '}
+            <span className="font-mono">rssb.rajasthan.gov.in</span> — paired strictly by exam
+            name, subject, and official paper code. Completely free with zero API quota limits.
+          </p>
+        </footer>
+      </main>
+
+      {/* Unified In-App PDF Viewer (Official RSSB/RPSC + Local Uploads) */}
+      {viewerDoc && <PdfViewerModal doc={viewerDoc} onClose={() => setViewerDoc(null)} />}
+
+      {/* Alerts & Web Push Notifications Drawer */}
+      <AlertsDrawer
+        open={showAlerts}
+        onClose={() => setShowAlerts(false)}
+        items={alerts}
+        lastCheckedAt={alertsCheckedAt}
+        subscriberCount={subscriberCount}
+        pushSupported={pushSupported}
+        pushSubscribed={pushSubscribed}
+        pushPermission={pushPermission}
+        pushBusy={pushBusy}
+        pushMessage={pushMessage}
+        syncing={syncing}
+        onTogglePush={handleTogglePush}
+        onSendTest={handleSendTestPush}
+        onSyncNow={handleSync}
+        onViewPdf={(doc) => {
+          setShowAlerts(false);
+          setViewerDoc(doc);
+        }}
+      />
+
+      <OfflineIndicator />
+
+      {/* Optional Upload Modal */}
+      {showUpload && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#181C24]/45 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="upload-heading"
+          onClick={() => setShowUpload(false)}
+        >
+          <form
+            onSubmit={handleUploadSubmit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-lg border border-[#E3DDD3] bg-white p-5 sm:p-6"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <h2 id="upload-heading" className="font-display text-xl font-medium text-[#181C24]">
+                Upload PDF to Section
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowUpload(false)}
+                aria-label="Close"
+                className="flex h-9 w-9 items-center justify-center rounded-md text-[#555E6B] hover:bg-[#F2EFE9]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-3 text-sm">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="u-board" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                    Board Section
+                  </label>
+                  <select
+                    id="u-board"
+                    value={uBoard}
+                    onChange={(e) => setUBoard(e.target.value as BoardType)}
+                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
+                  >
+                    <option value="RPSC">RPSC</option>
+                    <option value="RSSB">RSSB</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="u-year" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                    Year
+                  </label>
+                  <input
+                    id="u-year"
+                    type="number"
+                    min={2000}
+                    max={2030}
+                    value={uYear}
+                    onChange={(e) => setUYear(e.target.value)}
+                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="u-exam" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                  Exam Name
+                </label>
+                <input
+                  id="u-exam"
+                  type="text"
+                  required
+                  value={uExam}
+                  onChange={(e) => setUExam(e.target.value)}
+                  placeholder="e.g. CET Senior Secondary Level 2026"
+                  className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-2">
+                  <label htmlFor="u-label" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                    Paper / Subject
+                  </label>
+                  <input
+                    id="u-label"
+                    type="text"
+                    required
+                    value={uLabel}
+                    onChange={(e) => setULabel(e.target.value)}
+                    placeholder="e.g. First Shift Set 1"
+                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="u-code" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                    Code
+                  </label>
+                  <input
+                    id="u-code"
+                    type="text"
+                    value={uCode}
+                    onChange={(e) => setUCode(e.target.value)}
+                    placeholder="D347"
+                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 font-mono text-sm uppercase"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="u-kind" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                  Document Type
+                </label>
+                <select
+                  id="u-kind"
+                  value={uKind}
+                  onChange={(e) => setUKind(e.target.value as UploadDocKind)}
+                  className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
+                >
+                  <option value="qp">Master Question Paper</option>
+                  <option value="prov">Provisional / Model Key</option>
+                  <option value="final">Final Answer Key</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="u-file" className="mb-1 block text-xs font-medium text-[#555E6B]">
+                  PDF File (max 20 MB)
+                </label>
+                <input
+                  id="u-file"
+                  type="file"
+                  required
+                  accept="application/pdf,.pdf"
+                  onChange={(e) => setUFile(e.target.files?.[0] ?? null)}
+                  className="block w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 py-2 text-xs text-[#555E6B] file:mr-3 file:rounded file:border-0 file:bg-[#1B365D] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-white"
+                />
+              </div>
+
+              {uError && (
+                <p className="rounded-md border border-[#9A4B26]/30 bg-[#9A4B26]/5 px-3 py-2 text-xs text-[#9A4B26]">
+                  {uError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowUpload(false)}
+                  className="h-10 rounded-md border border-[#C9C0B2] px-4 text-xs font-medium text-[#181C24]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={uploading}
+                  className="h-10 rounded-md bg-[#1B365D] px-4 text-xs font-medium text-white hover:bg-[#142947] disabled:opacity-60"
+                >
+                  {uploading ? 'Uploading…' : 'Save PDF'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
