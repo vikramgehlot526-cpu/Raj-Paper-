@@ -637,7 +637,7 @@ public class MainActivity extends BridgeActivity {
             List<X509Certificate> queue = new ArrayList<>();
             for (X509Certificate c : chain) queue.add(c);
 
-            Pattern urlPat = Pattern.compile("https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+");
+            Pattern urlPat = Pattern.compile("https?://[A-Za-z0-9._~:/?#@!$&'()*+,;=%-]+");
             int idx = 0;
             int maxHops = 4;
             while (idx < queue.size() && maxHops > 0) {
@@ -715,12 +715,18 @@ public class MainActivity extends BridgeActivity {
                 URL u = new URL(normUrl);
                 String host = u.getHost().toLowerCase();
                 if ("rssb.rajasthan.gov.in".equals(host)) {
-                    list.add(normUrl.replaceFirst("(?i)://rssb\\.rajasthan\\.gov\\.in", "://rsmssb.rajasthan.gov.in"));
+                    list.add(replaceHostPrefix(normUrl, host, "rsmssb.rajasthan.gov.in"));
                 } else if ("rsmssb.rajasthan.gov.in".equals(host)) {
-                    list.add(normUrl.replaceFirst("(?i)://rsmssb\\.rajasthan\\.gov\\.in", "://rssb.rajasthan.gov.in"));
+                    list.add(replaceHostPrefix(normUrl, host, "rssb.rajasthan.gov.in"));
                 }
             } catch (Exception ignored) {}
             return list;
+        }
+
+        private String replaceHostPrefix(String url, String oldHost, String newHost) {
+            int idx = url.toLowerCase().indexOf("://" + oldHost);
+            if (idx < 0) return url;
+            return url.substring(0, idx + 3) + newHost + url.substring(idx + 3 + oldHost.length());
         }
 
         private String friendlyError(Exception e, String host) {
@@ -728,7 +734,7 @@ public class MainActivity extends BridgeActivity {
             String msg = e.getMessage() != null ? e.getMessage() : "";
             String low = msg.toLowerCase();
             if (e instanceof SSLHandshakeException || low.contains("certpath") || low.contains("trust anchor") || low.contains("ssl")) {
-                return host + " SSL chain incomplete hai — niche In-App Browser se seedha app me kholein.";
+                return host + " SSL chain incomplete hai - niche In-App Browser se seedha app me kholein.";
             }
             if (e instanceof SocketTimeoutException || low.contains("failed to connect") || low.contains("timed out") || low.contains("timeout")) {
                 return host + " server abhi slow/unreachable hai (5G/network issue). Retry ya In-App Browser try karein.";
