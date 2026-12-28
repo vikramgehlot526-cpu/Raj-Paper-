@@ -23,6 +23,7 @@ import {
   hasNativePdfEngine,
   hasOfflinePdf,
   isNativeAndroidApp,
+  openInAppBrowser,
   startNativePdfDownload,
   subscribeNativeDownloadEvents,
   type NativePdfInfo,
@@ -822,29 +823,37 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
 
         {status === 'error' && (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
-            <div className="max-w-sm space-y-1.5">
-              <p className="text-sm font-semibold">PDF load nahi ho paya</p>
-              <p className="text-xs text-[#D6CEC2]">
-                {errorMsg || 'Official website abhi slow ya unreachable hai. Retry dabayein.'}
+            <div className="max-w-sm space-y-2">
+              <p className="text-sm font-semibold">PDF direct download nahi ho paya</p>
+              <p className="text-xs leading-relaxed text-[#D6CEC2]">
+                {errorMsg || 'Official website abhi slow ya unreachable hai. Retry ya In-App Browser try karein.'}
               </p>
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
               <button
                 type="button"
                 onClick={() => setAttempt((a) => a + 1)}
-                className="rp-press inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#D8B256] px-5 text-xs font-semibold text-[#051A4B] hover:brightness-95"
+                className="rp-press inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#D8B256] px-4 text-xs font-semibold text-[#051A4B] hover:brightness-95"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>Retry Inside App</span>
               </button>
               <button
                 type="button"
-                onClick={onClose}
-                className="rp-press inline-flex h-10 items-center rounded-lg border border-white/25 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
+                onClick={() => void openInAppBrowser(doc.url)}
+                className="rp-press inline-flex h-10 items-center gap-1.5 rounded-lg border border-white/30 bg-white/15 px-4 text-xs font-semibold text-white hover:bg-white/25"
               >
-                Close
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Open in In-App Browser</span>
               </button>
             </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-[11px] text-[#9BA3B2] underline underline-offset-2 hover:text-white"
+            >
+              Close
+            </button>
           </div>
         )}
       </div>

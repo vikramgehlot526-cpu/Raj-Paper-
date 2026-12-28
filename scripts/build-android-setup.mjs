@@ -52,6 +52,13 @@ if (fs.existsSync(manifestPath)) {
     xml = xml.replace(/<application\b/, '<application\n        android:hardwareAccelerated="true"');
   }
 
+  if (!xml.includes('android:networkSecurityConfig=')) {
+    xml = xml.replace(
+      /<application\b/,
+      '<application\n        android:networkSecurityConfig="@xml/network_security_config"'
+    );
+  }
+
   // Ensure notification default icon & brand color metadata
   const notifMeta = `
         <meta-data
@@ -67,6 +74,42 @@ if (fs.existsSync(manifestPath)) {
   fs.writeFileSync(manifestPath, xml, 'utf8');
   console.log('Patched AndroidManifest.xml permissions & notification metadata.');
 }
+
+// 2b. Write network_security_config.xml: keep cleartext OFF globally, permit public CA AIA intermediate cert fetches (RFC 5280)
+const xmlDir = path.join(androidRes, 'xml');
+fs.mkdirSync(xmlDir, { recursive: true });
+fs.writeFileSync(
+  path.join(xmlDir, 'network_security_config.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- Public CA AIA intermediate certificate distribution endpoints (public .crt/.cer/.p7c only, validated via PKIX to system root) -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">sectigo.com</domain>
+        <domain includeSubdomains="true">comodoca.com</domain>
+        <domain includeSubdomains="true">digicert.com</domain>
+        <domain includeSubdomains="true">globalsign.com</domain>
+        <domain includeSubdomains="true">entrust.net</domain>
+        <domain includeSubdomains="true">geotrust.com</domain>
+        <domain includeSubdomains="true">certum.pl</domain>
+        <domain includeSubdomains="true">lencr.org</domain>
+        <domain includeSubdomains="true">emudhra.com</domain>
+        <domain includeSubdomains="true">esigner.in</domain>
+        <domain includeSubdomains="true">cca.gov.in</domain>
+        <domain includeSubdomains="true">nic.in</domain>
+        <domain includeSubdomains="true">pki.goog</domain>
+        <domain includeSubdomains="true">usertrust.com</domain>
+        <domain includeSubdomains="true">trust-provider.com</domain>
+    </domain-config>
+</network-security-config>
+`,
+  'utf8'
+);
+console.log('Generated res/xml/network_security_config.xml with strict base trust + CA AIA endpoints.');
 
 // 3. Configure brand color (#051A4B matching the royal navy RP crest) safely
 const valuesDir = path.join(androidRes, 'values');
@@ -343,20 +386,44 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.cert.CertPathBuilder;
+import java.security.cert.CertStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.CollectionCertStoreParameters;
+import java.security.cert.PKIXBuilderParameters;
+import java.security.cert.TrustAnchor;
+import java.security.cert.X509CertSelector;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -471,6 +538,8 @@ public class MainActivity extends BridgeActivity {
         private final Object indexLock = new Object();
         private final Object pdfLock = new Object();
         private final LruCache<String, byte[]> pageCache;
+        private final ConcurrentHashMap<String, List<X509Certificate>> aiaCertCache = new ConcurrentHashMap<>();
+        private final SSLSocketFactory aiaSocketFactory;
 
         private String currentHash = null;
         private ParcelFileDescriptor currentFd = null;
@@ -491,6 +560,183 @@ public class MainActivity extends BridgeActivity {
                     return value == null ? 0 : value.length;
                 }
             };
+            this.aiaSocketFactory = buildAiaSocketFactory();
+        }
+
+        private SSLSocketFactory buildAiaSocketFactory() {
+            try {
+                TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init((KeyStore) null);
+                X509TrustManager sysTm = null;
+                for (TrustManager tm : tmf.getTrustManagers()) {
+                    if (tm instanceof X509TrustManager) {
+                        sysTm = (X509TrustManager) tm;
+                        break;
+                    }
+                }
+                if (sysTm == null) return null;
+                final X509TrustManager defaultTm = sysTm;
+                final Set<TrustAnchor> systemAnchors = new HashSet<>();
+                for (X509Certificate root : defaultTm.getAcceptedIssuers()) {
+                    systemAnchors.add(new TrustAnchor(root, null));
+                }
+
+                X509TrustManager aiaTm = new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        defaultTm.checkClientTrusted(chain, authType);
+                    }
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                        try {
+                            defaultTm.checkServerTrusted(chain, authType);
+                            return;
+                        } catch (CertificateException initialErr) {
+                            if (chain == null || chain.length == 0 || systemAnchors.isEmpty()) {
+                                throw initialErr;
+                            }
+                            try {
+                                List<X509Certificate> extras = fetchAiaIntermediates(chain);
+                                if (extras.isEmpty()) {
+                                    throw initialErr;
+                                }
+                                List<Certificate> all = new ArrayList<>();
+                                for (X509Certificate c : chain) all.add(c);
+                                all.addAll(extras);
+                                X509CertSelector selector = new X509CertSelector();
+                                selector.setCertificate(chain[0]);
+                                PKIXBuilderParameters params = new PKIXBuilderParameters(systemAnchors, selector);
+                                params.setRevocationEnabled(false);
+                                CertStore store = CertStore.getInstance("Collection", new CollectionCertStoreParameters(all));
+                                params.addCertStore(store);
+                                CertPathBuilder.getInstance("PKIX").build(params);
+                            } catch (Exception verifyErr) {
+                                throw initialErr;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return defaultTm.getAcceptedIssuers();
+                    }
+                };
+
+                SSLContext ctx = SSLContext.getInstance("TLS");
+                ctx.init(null, new TrustManager[]{aiaTm}, null);
+                return ctx.getSocketFactory();
+            } catch (Exception e) {
+                return null;
+            }
+        }
+
+        private List<X509Certificate> fetchAiaIntermediates(X509Certificate[] chain) {
+            List<X509Certificate> collected = new ArrayList<>();
+            Set<String> visitedUrls = new HashSet<>();
+            List<X509Certificate> queue = new ArrayList<>();
+            for (X509Certificate c : chain) queue.add(c);
+
+            Pattern urlPat = Pattern.compile("https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+");
+            int idx = 0;
+            int maxHops = 4;
+            while (idx < queue.size() && maxHops > 0) {
+                X509Certificate current = queue.get(idx++);
+                byte[] ext = current.getExtensionValue("1.3.6.1.5.5.7.1.1");
+                if (ext == null || ext.length == 0) continue;
+                String ascii = new String(ext, StandardCharsets.ISO_8859_1);
+                Matcher m = urlPat.matcher(ascii);
+                while (m.find() && maxHops > 0) {
+                    String candidateUrl = m.group();
+                    String low = candidateUrl.toLowerCase();
+                    if (!low.endsWith(".crt") && !low.endsWith(".cer") && !low.endsWith(".p7c") &&
+                        !low.endsWith(".der") && !low.endsWith(".pem") && !low.contains("/ca") && !low.contains("cert")) {
+                        continue;
+                    }
+                    if (!visitedUrls.add(candidateUrl)) continue;
+                    maxHops--;
+
+                    List<X509Certificate> cached = aiaCertCache.get(candidateUrl);
+                    if (cached != null) {
+                        for (X509Certificate cc : cached) {
+                            collected.add(cc);
+                            queue.add(cc);
+                        }
+                        continue;
+                    }
+
+                    HttpURLConnection cConn = null;
+                    try {
+                        cConn = (HttpURLConnection) new URL(candidateUrl).openConnection();
+                        cConn.setConnectTimeout(6000);
+                        cConn.setReadTimeout(8000);
+                        cConn.setInstanceFollowRedirects(true);
+                        int code = cConn.getResponseCode();
+                        if (code >= 200 && code < 300) {
+                            try (InputStream cin = new BufferedInputStream(cConn.getInputStream())) {
+                                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                                byte[] buf = new byte[4096];
+                                int n;
+                                int total = 0;
+                                while ((n = cin.read(buf)) != -1 && total < 262144) {
+                                    bos.write(buf, 0, n);
+                                    total += n;
+                                }
+                                CertificateFactory cf = CertificateFactory.getInstance("X.509");
+                                Collection<? extends Certificate> parsed = cf.generateCertificates(new ByteArrayInputStream(bos.toByteArray()));
+                                List<X509Certificate> batch = new ArrayList<>();
+                                for (Certificate pc : parsed) {
+                                    if (pc instanceof X509Certificate) {
+                                        X509Certificate xc = (X509Certificate) pc;
+                                        batch.add(xc);
+                                        collected.add(xc);
+                                        queue.add(xc);
+                                    }
+                                }
+                                if (!batch.isEmpty()) {
+                                    aiaCertCache.put(candidateUrl, batch);
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Try next caIssuers URL if any
+                    } finally {
+                        if (cConn != null) cConn.disconnect();
+                    }
+                }
+            }
+            return collected;
+        }
+
+        private List<String> buildCandidateUrls(String normUrl) {
+            List<String> list = new ArrayList<>();
+            list.add(normUrl);
+            try {
+                URL u = new URL(normUrl);
+                String host = u.getHost().toLowerCase();
+                if ("rssb.rajasthan.gov.in".equals(host)) {
+                    list.add(normUrl.replaceFirst("(?i)://rssb\\.rajasthan\\.gov\\.in", "://rsmssb.rajasthan.gov.in"));
+                } else if ("rsmssb.rajasthan.gov.in".equals(host)) {
+                    list.add(normUrl.replaceFirst("(?i)://rsmssb\\.rajasthan\\.gov\\.in", "://rssb.rajasthan.gov.in"));
+                }
+            } catch (Exception ignored) {}
+            return list;
+        }
+
+        private String friendlyError(Exception e, String host) {
+            if (e == null) return "Server abhi busy hai. Retry ya In-App Browser se kholein.";
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            String low = msg.toLowerCase();
+            if (e instanceof SSLHandshakeException || low.contains("certpath") || low.contains("trust anchor") || low.contains("ssl")) {
+                return host + " SSL chain incomplete hai — niche In-App Browser se seedha app me kholein.";
+            }
+            if (e instanceof SocketTimeoutException || low.contains("failed to connect") || low.contains("timed out") || low.contains("timeout")) {
+                return host + " server abhi slow/unreachable hai (5G/network issue). Retry ya In-App Browser try karein.";
+            }
+            if (low.contains("unknownhost") || low.contains("unable to resolve host")) {
+                return "Internet connection check karein ya DNS error hai.";
+            }
+            return msg.isEmpty() ? "PDF load nahi ho paya. Retry ya In-App Browser try karein." : msg;
         }
 
         private boolean isAllowedUrl(String rawUrl) {
@@ -864,131 +1110,152 @@ public class MainActivity extends BridgeActivity {
                 @Override
                 public void run() {
                     File tmpFile = new File(storeDir, hash + ".pdf.tmp");
-                    HttpURLConnection conn = null;
-                    try {
-                        String currentUrl = normUrl;
-                        int status = 0;
-                        for (int hop = 0; hop < 6; hop++) {
-                            if (cancelled.get()) throw new Exception("Cancelled");
-                            if (!isAllowedUrl(currentUrl)) {
-                                throw new Exception("Redirected to untrusted host");
-                            }
-                            URL u = new URL(currentUrl);
-                            conn = (HttpURLConnection) u.openConnection();
-                            conn.setInstanceFollowRedirects(false);
-                            conn.setConnectTimeout(15000);
-                            conn.setReadTimeout(30000);
-                            conn.setRequestProperty("User-Agent", MOBILE_UA);
-                            conn.setRequestProperty("Accept", "application/pdf,application/octet-stream,*/*");
-                            conn.setRequestProperty("Accept-Encoding", "identity");
-                            conn.setRequestProperty("Connection", "close");
-                            status = conn.getResponseCode();
-                            if (status == HttpURLConnection.HTTP_MOVED_PERM ||
-                                status == HttpURLConnection.HTTP_MOVED_TEMP ||
-                                status == HttpURLConnection.HTTP_SEE_OTHER ||
-                                status == 307 || status == 308) {
-                                String loc = conn.getHeaderField("Location");
-                                conn.disconnect();
-                                if (loc == null || loc.isEmpty()) throw new Exception("Invalid redirect");
-                                currentUrl = new URL(u, loc).toURI().toASCIIString();
-                                continue;
-                            }
-                            break;
-                        }
-                        if (conn == null || status < 200 || status >= 300) {
-                            throw new Exception("Official server returned HTTP " + status);
-                        }
+                    List<String> candidates = buildCandidateUrls(normUrl);
+                    String primaryHost = "official server";
+                    try { primaryHost = new URL(normUrl).getHost(); } catch (Exception ignored) {}
 
-                        long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
-                            ? conn.getContentLengthLong()
-                            : conn.getContentLength();
-                        String enc = conn.getContentEncoding();
-                        InputStream rawIn = new BufferedInputStream(conn.getInputStream(), 16384);
-                        InputStream in = rawIn;
-                        if (enc != null && enc.toLowerCase().contains("gzip")) {
-                            in = new GZIPInputStream(rawIn);
-                        } else if (enc != null && enc.toLowerCase().contains("deflate")) {
-                            in = new InflaterInputStream(rawIn);
-                        }
+                    Exception lastErr = null;
+                    boolean success = false;
+                    boolean wasCancelled = false;
 
-                        long downloaded = 0;
-                        boolean headerChecked = false;
-                        long lastEmit = 0;
-                        byte[] buf = new byte[16384];
-                        try (FileOutputStream out = new FileOutputStream(tmpFile)) {
-                            int n;
-                            while ((n = in.read(buf)) != -1) {
-                                if (cancelled.get()) {
-                                    throw new Exception("Cancelled");
+                    for (int attemptIdx = 0; attemptIdx < candidates.size() && !success && !wasCancelled; attemptIdx++) {
+                        String startUrl = candidates.get(attemptIdx);
+                        int connectMs = attemptIdx == 0 ? 12000 : 18000;
+                        HttpURLConnection conn = null;
+                        try {
+                            String currentUrl = startUrl;
+                            int status = 0;
+                            for (int hop = 0; hop < 6; hop++) {
+                                if (cancelled.get()) { wasCancelled = true; throw new Exception("Cancelled"); }
+                                if (!isAllowedUrl(currentUrl)) {
+                                    throw new Exception("Redirected to untrusted host");
                                 }
-                                if (!headerChecked) {
-                                    if (n < 5) {
-                                        // Accumulate tiny chunk before checking
-                                        ByteArrayOutputStream head = new ByteArrayOutputStream();
-                                        head.write(buf, 0, n);
-                                        int more;
-                                        while (head.size() < 64 && (more = in.read(buf)) != -1) {
-                                            head.write(buf, 0, more);
+                                URL u = new URL(currentUrl);
+                                conn = (HttpURLConnection) u.openConnection();
+                                if (conn instanceof HttpsURLConnection && aiaSocketFactory != null) {
+                                    ((HttpsURLConnection) conn).setSSLSocketFactory(aiaSocketFactory);
+                                }
+                                conn.setInstanceFollowRedirects(false);
+                                conn.setConnectTimeout(connectMs);
+                                conn.setReadTimeout(35000);
+                                conn.setRequestProperty("User-Agent", MOBILE_UA);
+                                conn.setRequestProperty("Accept", "application/pdf,application/octet-stream,*/*");
+                                conn.setRequestProperty("Accept-Language", "en-IN,en;q=0.9");
+                                conn.setRequestProperty("Accept-Encoding", "identity");
+                                conn.setRequestProperty("Referer", u.getProtocol() + "://" + u.getHost() + "/");
+                                status = conn.getResponseCode();
+                                if (status == HttpURLConnection.HTTP_MOVED_PERM ||
+                                    status == HttpURLConnection.HTTP_MOVED_TEMP ||
+                                    status == HttpURLConnection.HTTP_SEE_OTHER ||
+                                    status == 307 || status == 308) {
+                                    String loc = conn.getHeaderField("Location");
+                                    conn.disconnect();
+                                    if (loc == null || loc.isEmpty()) throw new Exception("Invalid redirect");
+                                    currentUrl = new URL(u, loc).toURI().toASCIIString();
+                                    continue;
+                                }
+                                break;
+                            }
+                            if (conn == null || status < 200 || status >= 300) {
+                                throw new Exception("Official server returned HTTP " + status);
+                            }
+
+                            long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                                ? conn.getContentLengthLong()
+                                : conn.getContentLength();
+                            String enc = conn.getContentEncoding();
+                            InputStream rawIn = new BufferedInputStream(conn.getInputStream(), 16384);
+                            InputStream in = rawIn;
+                            if (enc != null && enc.toLowerCase().contains("gzip")) {
+                                in = new GZIPInputStream(rawIn);
+                            } else if (enc != null && enc.toLowerCase().contains("deflate")) {
+                                in = new InflaterInputStream(rawIn);
+                            }
+
+                            long downloaded = 0;
+                            boolean headerChecked = false;
+                            long lastEmit = 0;
+                            byte[] buf = new byte[16384];
+                            try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                                int n;
+                                while ((n = in.read(buf)) != -1) {
+                                    if (cancelled.get()) {
+                                        wasCancelled = true;
+                                        throw new Exception("Cancelled");
+                                    }
+                                    if (!headerChecked) {
+                                        if (n < 5) {
+                                            ByteArrayOutputStream head = new ByteArrayOutputStream();
+                                            head.write(buf, 0, n);
+                                            int more;
+                                            while (head.size() < 64 && (more = in.read(buf)) != -1) {
+                                                head.write(buf, 0, more);
+                                            }
+                                            byte[] hb = head.toByteArray();
+                                            if (!containsPdfHeader(hb, hb.length)) {
+                                                throw new Exception("Official server did not return a valid PDF");
+                                            }
+                                            headerChecked = true;
+                                            out.write(hb);
+                                            downloaded += hb.length;
+                                            continue;
                                         }
-                                        byte[] hb = head.toByteArray();
-                                        if (!containsPdfHeader(hb, hb.length)) {
+                                        if (!containsPdfHeader(buf, n)) {
                                             throw new Exception("Official server did not return a valid PDF");
                                         }
                                         headerChecked = true;
-                                        out.write(hb);
-                                        downloaded += hb.length;
-                                        continue;
                                     }
-                                    if (!containsPdfHeader(buf, n)) {
-                                        throw new Exception("Official server did not return a valid PDF");
-                                    }
-                                    headerChecked = true;
-                                }
-                                out.write(buf, 0, n);
-                                downloaded += n;
+                                    out.write(buf, 0, n);
+                                    downloaded += n;
 
-                                long now = System.currentTimeMillis();
-                                if (now - lastEmit > 160) {
-                                    lastEmit = now;
-                                    int pct = totalBytes > 0
-                                        ? (int) Math.min(98, Math.round((downloaded * 100.0) / totalBytes))
-                                        : -1;
-                                    emitProgress(rawUrl, "progress", pct, downloaded, Math.max(0, totalBytes), null);
+                                    long now = System.currentTimeMillis();
+                                    if (now - lastEmit > 160) {
+                                        lastEmit = now;
+                                        int pct = totalBytes > 0
+                                            ? (int) Math.min(98, Math.round((downloaded * 100.0) / totalBytes))
+                                            : -1;
+                                        emitProgress(rawUrl, "progress", pct, downloaded, Math.max(0, totalBytes), null);
+                                    }
                                 }
+                                out.getFD().sync();
+                            } finally {
+                                try { in.close(); } catch (Exception ignored) {}
                             }
-                            out.getFD().sync();
+
+                            if (!headerChecked || downloaded < 100) {
+                                throw new Exception("Official server returned an empty PDF");
+                            }
+
+                            if (destFile.exists()) destFile.delete();
+                            if (!tmpFile.renameTo(destFile)) {
+                                throw new Exception("Could not save PDF inside app storage");
+                            }
+
+                            int pages = inspectPageCount(destFile, hash);
+                            saveMeta(rawUrl, hash, title, board, docKind, paperCode, year, destFile.length(), pages);
+
+                            boolean exported = false;
+                            if (savePublicCopy) {
+                                exported = exportToPublicDownloads(destFile, sanitizeFileName(title, board, paperCode));
+                            }
+                            emitProgress(rawUrl, exported ? "exported" : "done", 100, destFile.length(), destFile.length(), null);
+                            success = true;
+                        } catch (Exception e) {
+                            if (tmpFile.exists()) tmpFile.delete();
+                            lastErr = e;
+                            if ("Cancelled".equals(e.getMessage()) || cancelled.get()) {
+                                wasCancelled = true;
+                            }
                         } finally {
-                            try { in.close(); } catch (Exception ignored) {}
+                            if (conn != null) conn.disconnect();
                         }
+                    }
 
-                        if (!headerChecked || downloaded < 100) {
-                            throw new Exception("Official server returned an empty PDF");
-                        }
-
-                        if (destFile.exists()) destFile.delete();
-                        if (!tmpFile.renameTo(destFile)) {
-                            throw new Exception("Could not save PDF inside app storage");
-                        }
-
-                        int pages = inspectPageCount(destFile, hash);
-                        saveMeta(rawUrl, hash, title, board, docKind, paperCode, year, destFile.length(), pages);
-
-                        boolean exported = false;
-                        if (savePublicCopy) {
-                            exported = exportToPublicDownloads(destFile, sanitizeFileName(title, board, paperCode));
-                        }
-                        emitProgress(rawUrl, exported ? "exported" : "done", 100, destFile.length(), destFile.length(), null);
-                    } catch (Exception e) {
-                        if (tmpFile.exists()) tmpFile.delete();
-                        String msg = e.getMessage() != null ? e.getMessage() : "Download failed";
-                        if ("Cancelled".equals(msg)) {
-                            emitProgress(rawUrl, "cancelled", 0, 0, 0, null);
-                        } else {
-                            emitProgress(rawUrl, "error", 0, 0, 0, msg);
-                        }
-                    } finally {
-                        if (conn != null) conn.disconnect();
-                        activeDownloads.remove(hash);
+                    activeDownloads.remove(hash);
+                    if (wasCancelled) {
+                        emitProgress(rawUrl, "cancelled", 0, 0, 0, null);
+                    } else if (!success) {
+                        emitProgress(rawUrl, "error", 0, 0, 0, friendlyError(lastErr, primaryHost));
                     }
                 }
             });

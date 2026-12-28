@@ -89,6 +89,19 @@ export default function App() {
     const raw = Number(localStorage.getItem('rajpaper_seen_alerts') || '0');
     return Number.isFinite(raw) ? raw : 0;
   });
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('rajpaper_dismissed_alerts') || '[]');
+      return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const dismissedAlertSet = useMemo(() => new Set(dismissedAlertIds), [dismissedAlertIds]);
+  const visibleAlerts = useMemo(
+    () => alerts.filter((a) => !dismissedAlertSet.has(a.id)),
+    [alerts, dismissedAlertSet]
+  );
   const [nativeNotifSupported] = useState(() => hasNativeLocalNotifications());
   const [pushSupported] = useState(() => hasNativeLocalNotifications() || isPushSupported());
   const [pushPermission, setPushPermission] = useState<NotificationPermission | 'unsupported'>(() =>
@@ -359,10 +372,43 @@ export default function App() {
   const handleOpenAlerts = () => {
     setShowAlerts(true);
     setPushMessage(null);
-    setSeenAlertsCount(alerts.length);
-    localStorage.setItem('rajpaper_seen_alerts', String(alerts.length));
+    setSeenAlertsCount(visibleAlerts.length);
+    localStorage.setItem('rajpaper_seen_alerts', String(visibleAlerts.length));
     void loadAlerts();
   };
+
+  const handleDismissAlert = useCallback((id: string) => {
+    setDismissedAlertIds((prev) => {
+      if (prev.includes(id)) return prev;
+      const next = [...prev.slice(-499), id];
+      try {
+        localStorage.setItem('rajpaper_dismissed_alerts', JSON.stringify(next));
+      } catch {
+        // Ignore quota errors
+      }
+      return next;
+    });
+    setSeenAlertsCount((c) => {
+      const nextCount = Math.max(0, c - 1);
+      localStorage.setItem('rajpaper_seen_alerts', String(nextCount));
+      return nextCount;
+    });
+  }, []);
+
+  const handleClearAllAlerts = useCallback(() => {
+    const allIds = alerts.map((a) => a.id);
+    setDismissedAlertIds((prev) => {
+      const merged = Array.from(new Set([...prev, ...allIds])).slice(-500);
+      try {
+        localStorage.setItem('rajpaper_dismissed_alerts', JSON.stringify(merged));
+      } catch {
+        // Ignore quota errors
+      }
+      return merged;
+    });
+    setSeenAlertsCount(0);
+    localStorage.setItem('rajpaper_seen_alerts', '0');
+  }, [alerts]);
 
   const handleTogglePush = async () => {
     if (!pushSupported || pushBusy) return;
@@ -642,7 +688,7 @@ export default function App() {
       <AppSplashScreen />
 
       {/* Sticky Minimal Header */}
-      <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3]/98 md:bg-[#F9F7F3]/95 md:backdrop-blur-sm">
+      <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3] shadow-[0_1px_4px_rgba(5,26,75,0.04)]">
         <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6">
           <a
             href="#top"
@@ -692,9 +738,9 @@ export default function App() {
               className="relative hidden md:inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
             >
               <Bell className="h-4 w-4" />
-              {alerts.length > seenAlertsCount && (
+              {visibleAlerts.length > seenAlertsCount && (
                 <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#9A4B26] px-1 text-[9px] font-bold text-white">
-                  {Math.min(99, alerts.length - seenAlertsCount)}
+                  {Math.min(99, visibleAlerts.length - seenAlertsCount)}
                 </span>
               )}
             </button>
@@ -946,7 +992,7 @@ export default function App() {
       <AlertsDrawer
         open={showAlerts}
         onClose={() => setShowAlerts(false)}
-        items={alerts}
+        items={visibleAlerts}
         lastCheckedAt={alertsCheckedAt}
         subscriberCount={subscriberCount}
         pushSupported={pushSupported}
@@ -964,6 +1010,8 @@ export default function App() {
           setViewerDoc(doc);
         }}
         onDownloadInApp={nativePdfEngine ? handleDownloadInApp : undefined}
+        onDismissAlert={handleDismissAlert}
+        onClearAllAlerts={handleClearAllAlerts}
       />
 
       <OfflineIndicator />
@@ -972,7 +1020,7 @@ export default function App() {
         activeTab={
           (showAlerts ? 'ALERTS' : showDownloads ? 'SAVED' : viewMode) as NavTab
         }
-        unreadAlerts={Math.max(0, alerts.length - seenAlertsCount)}
+        unreadAlerts={Math.max(0, visibleAlerts.length - seenAlertsCount)}
         savedCount={savedItems.length}
         rpscCount={counts.rpscExams}
         rssbCount={counts.rssbExams}

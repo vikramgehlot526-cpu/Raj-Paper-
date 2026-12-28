@@ -42,7 +42,11 @@ interface CapacitorGlobal {
       schedule: (opts: { notifications: NativeLocalNotificationOptions[] }) => Promise<void>;
     };
     Browser?: {
-      open: (opts: { url: string }) => Promise<void>;
+      open: (opts: {
+        url: string;
+        toolbarColor?: string;
+        presentationStyle?: 'fullscreen' | 'popover';
+      }) => Promise<void>;
     };
     CapacitorHttp?: NativeHttpPlugin;
   };
@@ -177,6 +181,23 @@ export async function openExternalUrl(url: string): Promise<void> {
   if (isNativeAndroidApp() && browser) {
     try {
       await browser.open({ url });
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+export async function openInAppBrowser(url: string): Promise<void> {
+  const browser = getCap()?.Plugins?.Browser;
+  if (isNativeAndroidApp() && browser) {
+    try {
+      await browser.open({
+        url,
+        toolbarColor: '#051A4B',
+        presentationStyle: 'fullscreen',
+      });
       return;
     } catch {
       // Fallback below
