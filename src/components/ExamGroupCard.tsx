@@ -1,5 +1,5 @@
 import { CheckCircle2, ChevronDown, Download, Eye, FileText, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { ExamGroup, PairedPaper, UploadDocKind, ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
 import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
@@ -7,7 +7,8 @@ import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
 interface ExamGroupCardProps {
   group: ExamGroup;
   expanded: boolean;
-  onToggle: () => void;
+  index?: number;
+  onToggle: (examKey: string) => void;
   onViewPdf: (doc: ViewerDocument) => void;
   onDeleteLocal: (id: string) => void;
 }
@@ -130,33 +131,48 @@ function buildShiftSections(papers: PairedPaper[]): ShiftSection[] | null {
   return [...buckets.values()].sort((a, b) => a.order - b.order);
 }
 
-export function ExamGroupCard({
+const ExamGroupCardImpl = ({
   group,
   expanded,
+  index = 0,
   onToggle,
   onViewPdf,
   onDeleteLocal,
-}: ExamGroupCardProps) {
+}: ExamGroupCardProps) => {
   const [selectedYear, setSelectedYear] = useState<number | 'ALL'>('ALL');
   const [selectedShift, setSelectedShift] = useState<string>('ALL');
+  const [showAllPapers, setShowAllPapers] = useState(false);
 
   const isRpsc = group.board === 'RPSC';
-  const accentText = isRpsc ? 'text-[#1B365D]' : 'text-[#9A4B26]';
-  const accentBg = isRpsc ? 'bg-[#1B365D] hover:bg-[#142947]' : 'bg-[#9A4B26] hover:bg-[#7D3C1D]';
-  const activeTabClass = isRpsc ? 'bg-[#1B365D] text-white' : 'bg-[#9A4B26] text-white';
+  const accentText = isRpsc ? 'text-[#051A4B]' : 'text-[#9A4B26]';
+  const accentBg = isRpsc ? 'bg-[#051A4B] hover:bg-[#0B2A70]' : 'bg-[#9A4B26] hover:bg-[#7D3C1D]';
+  const activeTabClass = isRpsc ? 'bg-[#051A4B] text-white shadow-xs' : 'bg-[#9A4B26] text-white shadow-xs';
+  const yearChipBg = isRpsc
+    ? 'bg-[#051A4B]/[0.06] text-[#051A4B]'
+    : 'bg-[#9A4B26]/[0.08] text-[#9A4B26]';
   const shiftHeaderBg = isRpsc
-    ? 'bg-[#1B365D]/[0.06] border-[#1B365D]/15'
-    : 'bg-[#9A4B26]/[0.06] border-[#9A4B26]/15';
+    ? 'bg-[#051A4B]/[0.05] border-[#051A4B]/12'
+    : 'bg-[#9A4B26]/[0.05] border-[#9A4B26]/12';
+  const animateEntrance = index < 6;
+  const enterDelayMs = animateEntrance ? index * 30 : 0;
+
+  // Limit initial expanded rows so huge exams (e.g. 152 RAS papers) open instantaneously without lag on Android
+  const MAX_INITIAL_ROWS = 24;
+  const totalFilteredPapers =
+    selectedYear === 'ALL'
+      ? group.papers.length
+      : group.papers.filter((p) => p.year === selectedYear).length;
+  const isCapped = !showAllPapers && totalFilteredPapers > MAX_INITIAL_ROWS;
 
   // Default to the latest year when an exam spans multiple years and user hasn't picked one yet?
   // Keep "All" as default when single-year, or show year-by-year sections cleanly!
-  const yearFilteredPapers = useMemo(
-    () =>
+  const yearFilteredPapers = useMemo(() => {
+    const list =
       selectedYear === 'ALL'
         ? group.papers
-        : group.papers.filter((p) => p.year === selectedYear),
-    [group.papers, selectedYear]
-  );
+        : group.papers.filter((p) => p.year === selectedYear);
+    return isCapped ? list.slice(0, MAX_INITIAL_ROWS) : list;
+  }, [group.papers, selectedYear, isCapped]);
 
   // Build Shift sections per year (so "All Years" never merges 2026 Shift 1 with 2024 Shift 1!)
   const yearBlocks = useMemo(() => {
@@ -178,6 +194,7 @@ export function ExamGroupCard({
   const handleYearChange = (yr: number | 'ALL') => {
     setSelectedYear(yr);
     setSelectedShift('ALL');
+    setShowAllPapers(false);
   };
 
   const renderPaperRow = (paper: PairedPaper) => {
@@ -204,14 +221,14 @@ export function ExamGroupCard({
       primaryClass: string,
       icon?: 'file' | 'check'
     ) => (
-      <div className="inline-flex overflow-hidden rounded-md shadow-xs">
+      <div className="rp-press inline-flex overflow-hidden rounded-xl shadow-[0_1px_2px_rgba(5,26,75,0.08)]">
         <button
           type="button"
           onClick={() => openDoc(docKind, url)}
-          className={`inline-flex h-8 items-center justify-center gap-1 px-2.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${primaryClass}`}
+          className={`inline-flex h-9 items-center justify-center gap-1.5 px-3 text-[11.5px] font-medium transition-colors whitespace-nowrap ${primaryClass}`}
         >
-          {icon === 'file' && <FileText className="h-3 w-3 shrink-0" />}
-          {icon === 'check' && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+          {icon === 'file' && <FileText className="h-3.5 w-3.5 shrink-0" />}
+          {icon === 'check' && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
           <span>{label}</span>
           <Eye className="h-3 w-3 opacity-80 shrink-0" />
         </button>
@@ -228,14 +245,14 @@ export function ExamGroupCard({
           download={isLocal ? true : undefined}
           aria-label={`Download ${label}`}
           title={`Download ${label} PDF`}
-          className={`inline-flex h-8 w-8 items-center justify-center border-l transition-colors ${
+          className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
             docKind === 'prov'
               ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
-              : 'border-white/25 text-white hover:brightness-90 ' +
-                (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#1B365D]' : 'bg-[#9A4B26]')
+              : 'border-white/20 text-white hover:brightness-90 ' +
+                (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
           }`}
         >
-          <Download className="h-3 w-3 shrink-0" />
+          <Download className="h-3.5 w-3.5 shrink-0" />
         </a>
       </div>
     );
@@ -309,28 +326,41 @@ export function ExamGroupCard({
   };
 
   return (
-    <article className="overflow-hidden rounded-lg border border-[#E3DDD3] bg-white">
+    <article
+      className={`overflow-hidden rounded-2xl border bg-white transition-[transform,box-shadow,border-color] duration-200 ease-out ${
+        animateEntrance ? 'rp-card-enter' : ''
+      } ${
+        expanded
+          ? 'border-[#C9C0B2] shadow-[0_8px_24px_rgba(5,26,75,0.08)]'
+          : 'rp-exam-card border-[#E6E0D6] shadow-[0_1px_2px_rgba(5,26,75,0.04)] hover:border-[#CFC6B8] md:hover:-translate-y-0.5 md:hover:shadow-[0_8px_22px_rgba(5,26,75,0.07)]'
+      }`}
+      style={animateEntrance ? { animationDelay: `${enterDelayMs}ms` } : undefined}
+    >
       <button
         type="button"
-        onClick={onToggle}
+        onClick={() => onToggle(group.examKey)}
         aria-expanded={expanded}
-        className="flex w-full items-start justify-between gap-3 px-4 py-3.5 text-left transition-colors hover:bg-[#FAF8F4] sm:px-5"
+        className="rp-press flex w-full items-center gap-3 px-4 py-3.5 text-left transition-colors hover:bg-[#FAF8F4]/90 sm:px-5"
       >
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h3 className="text-[15.5px] font-semibold leading-snug text-[#181C24]">
-              {group.familyName}
-            </h3>
-            <span className="font-mono text-[11px] font-medium text-[#555E6B] tabular-nums">
-              ({group.years.join(', ')})
-            </span>
-          </div>
+        <div
+          className={`flex h-11 w-12 shrink-0 flex-col items-center justify-center rounded-xl font-mono tabular-nums ${yearChipBg}`}
+        >
+          <span className="text-[11px] font-bold leading-none">{group.latestYear}</span>
+          <span className="mt-1 text-[9px] font-medium leading-none opacity-75">
+            {group.years.length > 1 ? `${group.years.length} yrs` : group.board}
+          </span>
+        </div>
 
-          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-medium text-[#6E7684]">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-[15px] font-semibold leading-snug text-[#181C24] sm:text-[15.5px]">
+            {group.familyName}
+          </h3>
+
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-medium text-[#6E7684] tabular-nums">
             <span className={`font-semibold ${accentText}`}>{group.board}</span>
             <span aria-hidden="true">·</span>
             <span>
-              {group.qpCount} Master Paper{group.qpCount === 1 ? '' : 's'}
+              {group.qpCount} Paper{group.qpCount === 1 ? '' : 's'}
             </span>
             <span aria-hidden="true">·</span>
             <span>
@@ -341,21 +371,27 @@ export function ExamGroupCard({
                 <span aria-hidden="true">·</span>
                 <span className="inline-flex items-center gap-1 font-semibold text-[#1C5A3C]">
                   <CheckCircle2 className="h-3 w-3" />
-                  {group.pairedFinalCount} Verified Pair{group.pairedFinalCount === 1 ? '' : 's'}
+                  {group.pairedFinalCount} Matched
                 </span>
               </>
             )}
           </div>
         </div>
-        <ChevronDown
-          className={`mt-1 h-4 w-4 shrink-0 text-[#6E7684] transition-transform ${
-            expanded ? 'rotate-180' : ''
+        <span
+          className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors ${
+            expanded ? 'bg-[#051A4B]/8 text-[#051A4B]' : 'text-[#6E7684]'
           }`}
-        />
+        >
+          <ChevronDown
+            className={`h-4 w-4 transition-transform duration-200 ease-out ${
+              expanded ? 'rotate-180' : ''
+            }`}
+          />
+        </span>
       </button>
 
       {expanded && (
-        <div className="border-t border-[#E3DDD3] bg-[#F6F3ED]/60">
+        <div className="rp-accordion-panel border-t border-[#E3DDD3] bg-[#F6F3ED]/60">
           {/* Exam Year Filter Pills */}
           {group.years.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E3DDD3] bg-[#F6F3ED] px-4 py-2.5 sm:px-5">
@@ -504,9 +540,21 @@ export function ExamGroupCard({
                 </div>
               );
             })}
+
+            {isCapped && (
+              <button
+                type="button"
+                onClick={() => setShowAllPapers(true)}
+                className="rp-press flex h-10 w-full items-center justify-center rounded-xl border border-[#D6CEC2] bg-white text-xs font-semibold text-[#051A4B] hover:bg-[#FAF8F4]"
+              >
+                Show all {totalFilteredPapers} papers ({totalFilteredPapers - MAX_INITIAL_ROWS} more)
+              </button>
+            )}
           </div>
         </div>
       )}
     </article>
   );
-}
+};
+
+export const ExamGroupCard = memo(ExamGroupCardImpl);

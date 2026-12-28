@@ -1,5 +1,5 @@
-const CACHE_NAME = 'rajpaper-shell-v2';
-const APP_SHELL = ['/', '/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png'];
+const CACHE_NAME = 'rajpaper-shell-v3';
+const APP_SHELL = ['/', '/manifest.webmanifest', '/brand-logo.png', '/favicon.png', '/ic-badge-rp.png', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -70,7 +70,7 @@ self.addEventListener('fetch', (event) => {
 // Real Web Push Notification Handler
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'RajPaper Archive',
+    title: 'RajPaper',
     body: 'New official RPSC/RSSB paper or answer key uploaded.',
     url: '/',
     tag: 'rajpaper-update',
@@ -88,7 +88,7 @@ self.addEventListener('push', (event) => {
   const options = {
     body: payload.body,
     icon: '/pwa-192x192.png',
-    badge: '/pwa-192x192.png',
+    badge: '/ic-badge-rp.png',
     tag: payload.tag || 'rajpaper-update',
     renotify: true,
     vibrate: [150, 75, 150],

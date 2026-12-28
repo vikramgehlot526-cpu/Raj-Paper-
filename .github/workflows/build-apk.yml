@@ -42,7 +42,7 @@ jobs:
       - name: Install dependencies
         run: |
           npm install --legacy-peer-deps --no-audit --no-fund
-          npm install --legacy-peer-deps --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7 @capacitor/browser@7
+          npm install --legacy-peer-deps --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7 @capacitor/browser@7 @capacitor/splash-screen@7
 
       - name: Build web bundle
         env:
@@ -89,10 +89,10 @@ jobs:
           body: |
             Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
 
-            - Includes all 3,557+ verified official PDFs (works standalone on Android)
+            - Custom royal navy & gold **RP** logo across app icon, adaptive icon, splash screen, header & top notifications
+            - Mobile bottom navigation (**All**, **RPSC**, **RSSB**, **Alerts**, **Upload**)
             - Built-in PDF.js viewer (loads official PDFs directly inside the app with zoom & page numbers)
             - Direct standalone live sync from official RSSB/RPSC feeds with alerts & 6-hour auto-check
-            - Native Android local notifications & brand color (`#1B365D`)
           files: RajPaper.apk
           prerelease: false
           make_latest: true

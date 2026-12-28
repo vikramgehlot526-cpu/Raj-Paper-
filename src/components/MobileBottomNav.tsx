@@ -79,7 +79,7 @@ export function MobileBottomNav({
   return (
     <nav
       aria-label="Mobile navigation"
-      className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E3DDD3] bg-[#F9F7F3]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] md:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 border-t border-[#E3DDD3] bg-[#F9F7F3]/98 shadow-[0_-6px_24px_rgba(5,26,75,0.06)] pb-[env(safe-area-inset-bottom)] md:hidden"
     >
       <div className="mx-auto grid h-16 max-w-lg grid-cols-5">
         {items.map((item) => {
@@ -91,7 +91,7 @@ export function MobileBottomNav({
               type="button"
               onClick={item.onClick}
               aria-current={isActive ? 'page' : undefined}
-              className={`relative flex flex-col items-center justify-center gap-0.5 transition-colors active:bg-[#E3DDD3]/40 ${
+              className={`rp-press relative flex flex-col items-center justify-center gap-0.5 ${
                 isActive ? `${item.activeColor} font-semibold` : 'text-[#6E7684] hover:text-[#181C24]'
               }`}
             >

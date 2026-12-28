@@ -46,6 +46,12 @@ if (fs.existsSync(manifestPath)) {
     xml = xml.replace(/<application\b/, '<application\n        android:usesCleartextTraffic="false"');
   }
 
+  if (xml.includes('android:hardwareAccelerated=')) {
+    xml = xml.replace(/android:hardwareAccelerated="[^"]*"/, 'android:hardwareAccelerated="true"');
+  } else {
+    xml = xml.replace(/<application\b/, '<application\n        android:hardwareAccelerated="true"');
+  }
+
   // Ensure notification default icon & brand color metadata
   const notifMeta = `
         <meta-data
@@ -62,16 +68,16 @@ if (fs.existsSync(manifestPath)) {
   console.log('Patched AndroidManifest.xml permissions & notification metadata.');
 }
 
-// 3. Configure brand color (#1B365D) safely without colliding with Capacitor's colors.xml
+// 3. Configure brand color (#051A4B matching the royal navy RP crest) safely
 const valuesDir = path.join(androidRes, 'values');
 fs.mkdirSync(valuesDir, { recursive: true });
 fs.writeFileSync(
   path.join(valuesDir, 'rajpaper_colors.xml'),
   `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="rajpaper_brand">#1B365D</color>
-    <color name="rajpaper_brand_dark">#142947</color>
-    <color name="rajpaper_accent">#9A4B26</color>
+    <color name="rajpaper_brand">#051A4B</color>
+    <color name="rajpaper_brand_dark">#031030</color>
+    <color name="rajpaper_accent">#D8B256</color>
 </resources>
 `,
   'utf8'
@@ -81,15 +87,48 @@ const launcherBgPath = path.join(valuesDir, 'ic_launcher_background.xml');
 if (fs.existsSync(launcherBgPath)) {
   const bgXml = fs
     .readFileSync(launcherBgPath, 'utf8')
-    .replace(/#FFFFFF|#ffffff|#[0-9A-Fa-f]{6}/, '#1B365D');
+    .replace(/#FFFFFF|#ffffff|#[0-9A-Fa-f]{6}/, '#051A4B');
   fs.writeFileSync(launcherBgPath, bgXml, 'utf8');
 } else {
   fs.writeFileSync(
     launcherBgPath,
-    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#1B365D</color>\n</resources>\n`,
+    `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#051A4B</color>\n</resources>\n`,
     'utf8'
   );
 }
+
+// Ensure Android launch splash themes use royal navy #051A4B + custom splash drawable (incl. Android 12+ v31)
+const stylesPath = path.join(valuesDir, 'styles.xml');
+if (fs.existsSync(stylesPath)) {
+  let stylesXml = fs.readFileSync(stylesPath, 'utf8');
+  if (!stylesXml.includes('name="AppTheme.NoActionBarLaunch"')) {
+    stylesXml = stylesXml.replace(
+      /<\/resources>/,
+      `    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="android:background">@drawable/splash</item>
+    </style>
+</resources>`
+    );
+  }
+  fs.writeFileSync(stylesPath, stylesXml, 'utf8');
+}
+
+const valuesV31Dir = path.join(androidRes, 'values-v31');
+fs.mkdirSync(valuesV31Dir, { recursive: true });
+fs.writeFileSync(
+  path.join(valuesV31Dir, 'styles.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/rajpaper_brand</item>
+        <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
+        <item name="windowSplashScreenIconBackgroundColor">@color/rajpaper_brand</item>
+        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
+    </style>
+</resources>
+`,
+  'utf8'
+);
 
 const stringsPath = path.join(valuesDir, 'strings.xml');
 if (fs.existsSync(stringsPath)) {
@@ -105,27 +144,46 @@ if (fs.existsSync(stringsPath)) {
   fs.writeFileSync(stringsPath, stringsXml, 'utf8');
 }
 
-// 4. Generate crisp notification small icon (white silhouette vector)
+let hasConvert = false;
+try {
+  execFileSync('convert', ['-version'], { stdio: 'ignore' });
+  hasConvert = true;
+} catch {
+  hasConvert = false;
+}
+
+// 4. Install crisp monochrome Crown + RP silhouette icon for top Android status bar notifications
 const drawableDir = path.join(androidRes, 'drawable');
 fs.mkdirSync(drawableDir, { recursive: true });
-fs.writeFileSync(
-  path.join(drawableDir, 'ic_stat_rajpaper.xml'),
-  `<?xml version="1.0" encoding="utf-8"?>
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp"
-    android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M6,2h8l6,6v12c0,1.1 -0.9,2 -2,2H6c-1.1,0 -2,-0.9 -2,-2V4C4,2.9 4.9,2 6,2zM13,3.5V9h5.5L13,3.5zM8,13h8v1.5H8V13zM8,16h5v1.5H8V16z"/>
-</vector>
-`,
-  'utf8'
-);
+// Remove legacy plain paper vector if present so ic_stat_rajpaper.png is always resolved
+const legacyStatXml = path.join(drawableDir, 'ic_stat_rajpaper.xml');
+if (fs.existsSync(legacyStatXml)) fs.unlinkSync(legacyStatXml);
 
-// 5. Generate Android mipmap launcher icons from public/pwa-512x512.png
+const badgeSrc = path.join(rootDir, 'public', 'ic-badge-rp.png');
+if (fs.existsSync(badgeSrc)) {
+  fs.copyFileSync(badgeSrc, path.join(drawableDir, 'ic_stat_rajpaper.png'));
+  const notifDensities = [
+    ['drawable-mdpi', 24],
+    ['drawable-hdpi', 36],
+    ['drawable-xhdpi', 48],
+    ['drawable-xxhdpi', 72],
+    ['drawable-xxxhdpi', 96],
+  ];
+  for (const [folder, size] of notifDensities) {
+    const dir = path.join(androidRes, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    if (hasConvert) {
+      execFileSync('convert', [badgeSrc, '-resize', `${size}x${size}`, path.join(dir, 'ic_stat_rajpaper.png')]);
+    } else {
+      fs.copyFileSync(badgeSrc, path.join(dir, 'ic_stat_rajpaper.png'));
+    }
+  }
+  console.log('Generated Android status bar Crown+RP notification icons (ic_stat_rajpaper.png).');
+}
+
+// 5. Generate Android mipmap launcher icons from the custom RP crest assets
 const srcIcon = path.join(rootDir, 'public', 'pwa-512x512.png');
+const roundIcon = path.join(rootDir, 'public', 'brand-logo.png');
 const maskableIcon = path.join(rootDir, 'public', 'pwa-maskable-512x512.png');
 const mipmaps = [
   ['mipmap-mdpi', 48, 108],
@@ -135,21 +193,18 @@ const mipmaps = [
   ['mipmap-xxxhdpi', 192, 432],
 ];
 
-let hasConvert = false;
-try {
-  execFileSync('convert', ['-version'], { stdio: 'ignore' });
-  hasConvert = true;
-} catch {
-  hasConvert = false;
-}
-
 if (fs.existsSync(srcIcon)) {
   for (const [folder, size, fgSize] of mipmaps) {
     const dir = path.join(androidRes, folder);
     fs.mkdirSync(dir, { recursive: true });
     if (hasConvert) {
       execFileSync('convert', [srcIcon, '-resize', `${size}x${size}`, path.join(dir, 'ic_launcher.png')]);
-      execFileSync('convert', [srcIcon, '-resize', `${size}x${size}`, path.join(dir, 'ic_launcher_round.png')]);
+      execFileSync('convert', [
+        fs.existsSync(roundIcon) ? roundIcon : srcIcon,
+        '-resize',
+        `${size}x${size}`,
+        path.join(dir, 'ic_launcher_round.png'),
+      ]);
       execFileSync('convert', [
         fs.existsSync(maskableIcon) ? maskableIcon : srcIcon,
         '-resize',
@@ -158,7 +213,7 @@ if (fs.existsSync(srcIcon)) {
       ]);
     } else {
       fs.copyFileSync(srcIcon, path.join(dir, 'ic_launcher.png'));
-      fs.copyFileSync(srcIcon, path.join(dir, 'ic_launcher_round.png'));
+      fs.copyFileSync(fs.existsSync(roundIcon) ? roundIcon : srcIcon, path.join(dir, 'ic_launcher_round.png'));
       fs.copyFileSync(
         fs.existsSync(maskableIcon) ? maskableIcon : srcIcon,
         path.join(dir, 'ic_launcher_foreground.png')
@@ -166,6 +221,58 @@ if (fs.existsSync(srcIcon)) {
     }
   }
   console.log(`Generated Android mipmap launcher icons (ImageMagick=${hasConvert}).`);
+}
+
+// 5b. Generate native full-screen Splash Screens (royal navy #051A4B + centered RP crest)
+const bundledSplash = path.join(rootDir, 'public', 'splash.png');
+const splashLogo = fs.existsSync(roundIcon) ? roundIcon : srcIcon;
+if (fs.existsSync(splashLogo) && hasConvert) {
+  const buildSplash = (outFile, width, height, logoSize) => {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    execFileSync('convert', [
+      '-size', `${width}x${height}`, 'xc:#051A4B',
+      '(', splashLogo, '-resize', `${logoSize}x${logoSize}`, ')',
+      '-gravity', 'center', '-composite',
+      outFile,
+    ]);
+  };
+
+  buildSplash(path.join(drawableDir, 'splash.png'), 1080, 1920, 460);
+  const portSpecs = [
+    ['drawable-port-mdpi', 320, 480, 160],
+    ['drawable-port-hdpi', 480, 800, 230],
+    ['drawable-port-xhdpi', 720, 1280, 320],
+    ['drawable-port-xxhdpi', 960, 1600, 420],
+    ['drawable-port-xxxhdpi', 1280, 1920, 500],
+  ];
+  for (const [folder, w, h, s] of portSpecs) {
+    buildSplash(path.join(androidRes, folder, 'splash.png'), w, h, s);
+  }
+  const landSpecs = [
+    ['drawable-land-mdpi', 480, 320, 150],
+    ['drawable-land-hdpi', 800, 480, 220],
+    ['drawable-land-xhdpi', 1280, 720, 300],
+    ['drawable-land-xxhdpi', 1600, 960, 380],
+    ['drawable-land-xxxhdpi', 1920, 1280, 460],
+  ];
+  for (const [folder, w, h, s] of landSpecs) {
+    buildSplash(path.join(androidRes, folder, 'splash.png'), w, h, s);
+  }
+  console.log('Generated Android portrait & landscape splash screens with custom RP crest.');
+} else if (fs.existsSync(bundledSplash)) {
+  fs.copyFileSync(bundledSplash, path.join(drawableDir, 'splash.png'));
+  for (const folder of [
+    'drawable-port-mdpi',
+    'drawable-port-hdpi',
+    'drawable-port-xhdpi',
+    'drawable-port-xxhdpi',
+    'drawable-port-xxxhdpi',
+  ]) {
+    const dir = path.join(androidRes, folder);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.copyFileSync(bundledSplash, path.join(dir, 'splash.png'));
+  }
+  console.log('Copied bundled splash.png to Android splash drawables.');
 }
 
 // 6. Enhance MainActivity.java so PDF download links & external links open cleanly on Android
@@ -195,6 +302,7 @@ if (mainActPath) {
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.view.View;
 import android.webkit.DownloadListener;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -206,9 +314,12 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
         WebView webView = getBridge().getWebView();
         if (webView != null) {
+            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
             WebSettings settings = webView.getSettings();
             settings.setDomStorageEnabled(true);
             settings.setJavaScriptEnabled(true);
+            settings.setCacheMode(WebSettings.LOAD_DEFAULT);
             settings.setBuiltInZoomControls(true);
             settings.setDisplayZoomControls(false);
 

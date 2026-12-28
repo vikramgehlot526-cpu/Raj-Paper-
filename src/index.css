@@ -13,8 +13,9 @@
   --color-ink-subtle: #6E7684;
   --color-border-hairline: #E3DDD3;
   --color-border-strong: #C9C0B2;
-  --color-lapis: #1B365D;
-  --color-lapis-hover: #142947;
+  --color-lapis: #051A4B;
+  --color-lapis-hover: #0B2A70;
+  --color-gold: #D8B256;
   --color-sandstone: #9A4B26;
   --color-forest: #1C5A3C;
 }
@@ -25,6 +26,8 @@
     scroll-behavior: smooth;
     background-color: var(--color-canvas);
     color: var(--color-ink);
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
   }
 
   h1, h2, .font-display {
@@ -35,6 +38,79 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+@keyframes rpCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.988);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes rpPanelReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rpShimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.rp-card-enter {
+  animation: rpCardIn 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rp-exam-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+
+.rp-accordion-panel {
+  animation: rpPanelReveal 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.rp-press {
+  transition: transform 160ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), background-color 160ms ease, border-color 160ms ease;
+}
+
+.rp-press:active {
+  transform: scale(0.975);
+}
+
+.rp-hero-card {
+  background:
+    radial-gradient(120% 140% at 92% -10%, rgba(216, 178, 86, 0.22) 0%, rgba(216, 178, 86, 0) 52%),
+    radial-gradient(80% 100% at 0% 100%, rgba(29, 78, 170, 0.32) 0%, rgba(5, 26, 75, 0) 60%),
+    linear-gradient(135deg, #051A4B 0%, #092666 58%, #04153D 100%);
+}
+
+.rp-gold-line {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(90deg, rgba(216, 178, 86, 0.15), rgba(216, 178, 86, 0.85), rgba(216, 178, 86, 0.15));
+}
+
+.rp-gold-line::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.8), transparent);
+  animation: rpShimmer 3.8s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

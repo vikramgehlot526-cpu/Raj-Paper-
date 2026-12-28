@@ -1,14 +1,14 @@
 {
   "id": "/",
-  "name": "RajPaper Archive — RPSC & RSSB Papers",
+  "name": "RajPaper — RPSC & RSSB Papers",
   "short_name": "RajPaper",
   "description": "Verified Rajasthan RPSC & RSSB Master Question Papers and Final Answer Keys with instant PDF viewer and new-paper push alerts.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "background_color": "#F9F7F3",
-  "theme_color": "#1B365D",
+  "background_color": "#051A4B",
+  "theme_color": "#051A4B",
   "categories": ["education", "reference"],
   "icons": [
     {

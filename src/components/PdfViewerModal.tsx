@@ -11,6 +11,44 @@ interface PdfViewerModalProps {
 
 type ViewerStatus = 'loading' | 'canvas' | 'direct' | 'error';
 
+const NO_CORS_GOV_HOSTS = new Set([
+  'rpsc.rajasthan.gov.in',
+  'rssb.rajasthan.gov.in',
+  'rsmssb.rajasthan.gov.in',
+]);
+
+// Tiny bounded in-memory cache (max 3 PDFs / 25 MB) so reopening a recently viewed PDF is instant (0ms)
+const MAX_CACHE_BYTES = 25 * 1024 * 1024;
+const pdfByteCache = new Map<string, Uint8Array>();
+
+function getCachedPdf(url: string): Uint8Array | null {
+  const hit = pdfByteCache.get(url);
+  if (!hit) return null;
+  pdfByteCache.delete(url);
+  pdfByteCache.set(url, hit);
+  return hit;
+}
+
+function setCachedPdf(url: string, bytes: Uint8Array): void {
+  if (bytes.byteLength > MAX_CACHE_BYTES) return;
+  pdfByteCache.delete(url);
+  pdfByteCache.set(url, bytes);
+  while (pdfByteCache.size > 3) {
+    const oldest = pdfByteCache.keys().next().value;
+    if (oldest) pdfByteCache.delete(oldest);
+    else break;
+  }
+  let total = 0;
+  for (const v of pdfByteCache.values()) total += v.byteLength;
+  while (total > MAX_CACHE_BYTES && pdfByteCache.size > 1) {
+    const oldest = pdfByteCache.keys().next().value;
+    if (!oldest) break;
+    const removed = pdfByteCache.get(oldest);
+    total -= removed?.byteLength || 0;
+    pdfByteCache.delete(oldest);
+  }
+}
+
 export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
   const isLocal = Boolean(doc.isLocalUpload && doc.localUploadId);
   const directUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf` : doc.url;
@@ -34,9 +72,43 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         ? 'Provisional / Model Key'
         : 'Master Question Paper';
 
-  // Step 1: Download raw PDF bytes directly (native CapacitorHttp inside Android APK bypasses ALL CORS!)
+  // Step 1: Load PDF bytes instantaneously from cache, or fetch natively inside Android APK
   useEffect(() => {
     let cancelled = false;
+    let controller: AbortController | null = null;
+    const safeUrl = (() => {
+      try {
+        return new URL(doc.url).href;
+      } catch {
+        return doc.url;
+      }
+    })();
+    const host = (() => {
+      try {
+        return new URL(safeUrl).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })();
+
+    // Fast path: on web browsers, Rajasthan .gov.in servers lack CORS headers — show clean Official PDF Ready card INSTANTLY (0ms wait!)
+    if (!isLocal && !isNativeAndroidApp() && NO_CORS_GOV_HOSTS.has(host) && attempt === 0) {
+      setStatus('direct');
+      setErrorMsg(null);
+      setPdfBytes(null);
+      setPageCount(0);
+      return;
+    }
+
+    // Fast path: instant 0ms reopen if PDF is already in memory cache
+    const cacheKey = isLocal ? directUrl : safeUrl;
+    const cached = getCachedPdf(cacheKey);
+    if (cached && attempt === 0) {
+      setErrorMsg(null);
+      setPdfBytes(cached);
+      return;
+    }
+
     setStatus('loading');
     setErrorMsg(null);
     setPdfBytes(null);
@@ -45,24 +117,29 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
     (async () => {
       try {
         let bytes: Uint8Array;
-        const safeUrl = (() => {
-          try {
-            return new URL(doc.url).href;
-          } catch {
-            return doc.url;
-          }
-        })();
         if (isLocal) {
-          const res = await fetch(directUrl);
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          bytes = new Uint8Array(await res.arrayBuffer());
+          controller = new AbortController();
+          const t = window.setTimeout(() => controller?.abort(), 15000);
+          try {
+            const res = await fetch(directUrl, { signal: controller.signal });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            bytes = new Uint8Array(await res.arrayBuffer());
+          } finally {
+            window.clearTimeout(t);
+          }
         } else if (hasNativeHttp()) {
-          bytes = await nativeHttpGetBytes(safeUrl, 30000);
+          bytes = await nativeHttpGetBytes(safeUrl, 18000);
         } else {
-          // On web browsers, attempt direct fetch; if blocked by CORS fall back to Google Docs Viewer embed
-          const res = await fetch(safeUrl, { mode: 'cors' });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          bytes = new Uint8Array(await res.arrayBuffer());
+          // Non-gov.in web fetch with tight 6s timeout so UI never hangs
+          controller = new AbortController();
+          const t = window.setTimeout(() => controller?.abort(), 6000);
+          try {
+            const res = await fetch(safeUrl, { mode: 'cors', signal: controller.signal });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            bytes = new Uint8Array(await res.arrayBuffer());
+          } finally {
+            window.clearTimeout(t);
+          }
         }
 
         // Basic PDF header verification
@@ -74,14 +151,13 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           throw new Error('Official server did not return a valid PDF file.');
         }
 
+        setCachedPdf(cacheKey, bytes);
         if (!cancelled) {
           setPdfBytes(bytes);
         }
       } catch (err) {
         if (cancelled) return;
         if (!isLocal && !isNativeAndroidApp()) {
-          // Web browsers cannot fetch cross-origin .gov.in PDFs without CORS headers,
-          // and Google Docs Viewer returns "No preview available" for Rajasthan portals.
           setStatus('direct');
           return;
         }
@@ -96,29 +172,64 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
 
     return () => {
       cancelled = true;
+      if (controller) controller.abort();
     };
   }, [directUrl, doc.url, isLocal, attempt]);
 
-  // Step 2: Render crisp scrollable PDF pages onto <canvas> via Mozilla pdfjs-dist
+  // Step 2: Render scrollable PDF pages lazily via IntersectionObserver so large 50+ page PDFs never freeze Android
+  const parsedPdfRef = useRef<{
+    bytes: Uint8Array;
+    doc: { numPages: number; getPage: (n: number) => Promise<any> };
+    destroy: () => Promise<void>;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (parsedPdfRef.current) {
+        void parsedPdfRef.current.destroy().catch(() => undefined);
+        parsedPdfRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!pdfBytes || !pagesContainerRef.current) return;
     const container = pagesContainerRef.current;
+    const scrollRoot = container.parentElement;
     const taskId = ++renderTaskIdRef.current;
 
     let cancelled = false;
-    let loadingTask: { promise: Promise<{ numPages: number; getPage: (n: number) => Promise<any> }>; destroy: () => Promise<void> } | null = null;
+    let observer: IntersectionObserver | null = null;
+    const renderedPages = new Set<number>();
+    const renderingPages = new Set<number>();
 
     (async () => {
       try {
-        const pdfjs = await import('pdfjs-dist');
-        pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+        let pdfDoc: { numPages: number; getPage: (n: number) => Promise<any> };
+        if (parsedPdfRef.current && parsedPdfRef.current.bytes === pdfBytes) {
+          pdfDoc = parsedPdfRef.current.doc;
+        } else {
+          if (parsedPdfRef.current) {
+            await parsedPdfRef.current.destroy().catch(() => undefined);
+            parsedPdfRef.current = null;
+          }
+          const pdfjs = await import('pdfjs-dist');
+          pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
-        loadingTask = pdfjs.getDocument({ data: pdfBytes.slice(0) });
-        const pdfDoc = await loadingTask.promise;
-        if (cancelled || taskId !== renderTaskIdRef.current) {
-          await loadingTask.destroy().catch(() => undefined);
-          return;
+          const loadingTask = pdfjs.getDocument({ data: pdfBytes.slice(0) });
+          pdfDoc = await loadingTask.promise;
+          if (cancelled || taskId !== renderTaskIdRef.current) {
+            await loadingTask.destroy().catch(() => undefined);
+            return;
+          }
+          parsedPdfRef.current = {
+            bytes: pdfBytes,
+            doc: pdfDoc,
+            destroy: () => loadingTask.destroy(),
+          };
         }
+
+        if (cancelled || taskId !== renderTaskIdRef.current) return;
 
         setPageCount(pdfDoc.numPages);
         setStatus('canvas');
@@ -130,28 +241,36 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           container.parentElement?.clientWidth ||
           window.innerWidth;
         const availWidth = Math.max(280, Math.min(960, rawWidth - 16));
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        // Cap DPR at 1.5x to stay razor-sharp while cutting Android WebView bitmap RAM by ~44%
+        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
+        // Estimate page size from page 1 once so every placeholder has exact scroll height
+        const firstPage = await pdfDoc.getPage(1);
+        const firstUnscaled = firstPage.getViewport({ scale: 1 });
+        const estRatio = firstUnscaled.height / Math.max(1, firstUnscaled.width);
+        const estWidth = Math.floor(availWidth * zoom);
+        const estHeight = Math.floor(estWidth * estRatio);
+
+        const pageNodes = new Map<
+          number,
+          { wrapper: HTMLDivElement; canvas: HTMLCanvasElement }
+        >();
+
+        const frag = document.createDocumentFragment();
         for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-          if (cancelled || taskId !== renderTaskIdRef.current) break;
-
-          const page = await pdfDoc.getPage(pageNum);
-          const unscaled = page.getViewport({ scale: 1 });
-          const baseScale = availWidth / unscaled.width;
-          const viewport = page.getViewport({ scale: baseScale * zoom });
-
           const wrapper = document.createElement('div');
           wrapper.className = 'mx-auto mb-3 overflow-hidden rounded bg-white shadow-md';
-          wrapper.style.width = `${Math.floor(viewport.width)}px`;
+          wrapper.style.width = `${estWidth}px`;
+          wrapper.dataset.pageNum = String(pageNum);
 
           const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d');
-          canvas.width = Math.floor(viewport.width * dpr);
-          canvas.height = Math.floor(viewport.height * dpr);
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
+          canvas.width = 1;
+          canvas.height = 1;
+          canvas.style.width = `${estWidth}px`;
+          canvas.style.height = `${estHeight}px`;
           canvas.style.maxWidth = 'none';
           canvas.style.display = 'block';
+          canvas.style.backgroundColor = '#FFFFFF';
 
           const badge = document.createElement('div');
           badge.className = 'bg-[#F2EFE9] px-2 py-0.5 text-center font-mono text-[10px] text-[#555E6B]';
@@ -159,29 +278,100 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
 
           wrapper.appendChild(canvas);
           wrapper.appendChild(badge);
-          container.appendChild(wrapper);
+          frag.appendChild(wrapper);
+          pageNodes.set(pageNum, { wrapper, canvas });
+        }
+        container.appendChild(frag);
 
-          if (ctx) {
-            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+        const renderPage = async (pageNum: number) => {
+          if (
+            cancelled ||
+            taskId !== renderTaskIdRef.current ||
+            renderedPages.has(pageNum) ||
+            renderingPages.has(pageNum)
+          ) {
+            return;
+          }
+          const node = pageNodes.get(pageNum);
+          if (!node) return;
+
+          renderingPages.add(pageNum);
+          try {
+            const page = await pdfDoc.getPage(pageNum);
+            if (cancelled || taskId !== renderTaskIdRef.current) return;
+
+            const unscaled = page.getViewport({ scale: 1 });
+            const baseScale = availWidth / unscaled.width;
+            const viewport = page.getViewport({ scale: baseScale * zoom });
+            const w = Math.floor(viewport.width);
+            const h = Math.floor(viewport.height);
+
+            node.wrapper.style.width = `${w}px`;
+            node.canvas.width = Math.floor(w * dpr);
+            node.canvas.height = Math.floor(h * dpr);
+            node.canvas.style.width = `${w}px`;
+            node.canvas.style.height = `${h}px`;
+
+            const ctx = node.canvas.getContext('2d');
+            if (ctx) {
+              ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+              await page.render({ canvas: node.canvas, canvasContext: ctx, viewport }).promise;
+            }
+            renderedPages.add(pageNum);
+          } catch {
+            // Keep placeholder intact if a single page cancels during rapid scroll
+          } finally {
+            renderingPages.delete(pageNum);
+          }
+        };
+
+        const releasePage = (pageNum: number) => {
+          if (!renderedPages.has(pageNum)) return;
+          const node = pageNodes.get(pageNum);
+          if (!node) return;
+          node.canvas.width = 1;
+          node.canvas.height = 1;
+          renderedPages.delete(pageNum);
+        };
+
+        // Immediately paint first 2 pages so user sees crisp content instantaneously
+        void renderPage(1);
+        if (pdfDoc.numPages >= 2) void renderPage(2);
+
+        if (typeof IntersectionObserver !== 'undefined') {
+          const recycleOffscreen = pdfDoc.numPages > 12;
+          observer = new IntersectionObserver(
+            (entries) => {
+              for (const entry of entries) {
+                const pageNum = Number((entry.target as HTMLElement).dataset.pageNum || '0');
+                if (!pageNum) continue;
+                if (entry.isIntersecting) {
+                  void renderPage(pageNum);
+                } else if (recycleOffscreen && pageNum > 2) {
+                  releasePage(pageNum);
+                }
+              }
+            },
+            { root: scrollRoot, rootMargin: '800px 0px' }
+          );
+          for (const { wrapper } of pageNodes.values()) {
+            observer.observe(wrapper);
+          }
+        } else {
+          for (let i = 1; i <= Math.min(pdfDoc.numPages, 12); i++) {
+            void renderPage(i);
           }
         }
       } catch (err) {
         if (cancelled || taskId !== renderTaskIdRef.current) return;
         setErrorMsg(err instanceof Error ? err.message : 'PDF rendering failed.');
         setStatus('error');
-      } finally {
-        if (loadingTask && (cancelled || taskId !== renderTaskIdRef.current)) {
-          await loadingTask.destroy().catch(() => undefined);
-        }
       }
     })();
 
     return () => {
       cancelled = true;
-      if (loadingTask) {
-        void loadingTask.destroy().catch(() => undefined);
-      }
+      if (observer) observer.disconnect();
     };
   }, [pdfBytes, zoom]);
 
@@ -281,14 +471,26 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       {/* Viewer Body */}
       <div className="relative flex-1 overflow-auto bg-[#3B3F46] sm:rounded-b-lg">
         {status === 'loading' && (
-          <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-white">
+          <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
             <Loader2 className="h-8 w-8 animate-spin text-[#F9F7F3]" />
             <div className="space-y-1">
               <p className="text-sm font-medium">Loading official PDF…</p>
               <p className="text-xs text-[#C9C0B2]">
-                Fetching directly from {doc.board === 'RPSC' ? 'rpsc.rajasthan.gov.in' : 'rssb.rajasthan.gov.in'}
+                Fetching directly from {sourceHost}
               </p>
             </div>
+            {!isLocal && (
+              <a
+                href={doc.url}
+                onClick={handleDownload}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rp-press mt-1 inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Open Directly</span>
+              </a>
+            )}
           </div>
         )}
 

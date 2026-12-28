@@ -9,6 +9,7 @@ import type {
   ViewerDocument,
 } from '../shared/types.ts';
 import { AlertsDrawer } from './components/AlertsDrawer.tsx';
+import { AppSplashScreen } from './components/AppSplashScreen.tsx';
 import { ExamGroupCard } from './components/ExamGroupCard.tsx';
 import { MobileBottomNav, type NavTab } from './components/MobileBottomNav.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -51,6 +52,10 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [visibleLimits, setVisibleLimits] = useState<{ RPSC: number; RSSB: number }>({
+    RPSC: 18,
+    RSSB: 18,
+  });
   const [viewerDoc, setViewerDoc] = useState<ViewerDocument | null>(null);
 
   // Alerts & Web Push state
@@ -368,7 +373,7 @@ export default function App() {
     }
   };
 
-  const handleDeleteLocal = async (id: string) => {
+  const handleDeleteLocal = useCallback(async (id: string) => {
     try {
       await deleteLocalPdf(id);
       setNotice('Uploaded PDF removed.');
@@ -376,11 +381,11 @@ export default function App() {
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'Could not delete.');
     }
-  };
+  }, [loadArchive]);
 
-  const toggleExam = (key: string) => {
+  const toggleExam = useCallback((key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
+  }, []);
 
   const rpscGroups = data?.rpsc ?? [];
   const rssbGroups = data?.rssb ?? [];
@@ -406,59 +411,79 @@ export default function App() {
     stats: { exams: number; matched: number; files: number }
   ) => {
     const isRpsc = board === 'RPSC';
-    const borderTop = isRpsc ? 'border-t-[#1B365D]' : 'border-t-[#9A4B26]';
-    const labelColor = isRpsc ? 'text-[#1B365D]' : 'text-[#9A4B26]';
-    const badgeBg = isRpsc ? 'bg-[#1B365D]/10 text-[#1B365D]' : 'bg-[#9A4B26]/10 text-[#9A4B26]';
+    const borderTop = isRpsc ? 'border-t-[#051A4B]' : 'border-t-[#9A4B26]';
+    const labelColor = isRpsc ? 'text-[#051A4B]' : 'text-[#9A4B26]';
 
     return (
       <section
         aria-label={`${board} Section`}
-        className={`flex flex-col rounded-xl border border-[#E3DDD3] border-t-4 ${borderTop} bg-[#F5F2EC]/70 p-4 sm:p-5`}
+        className={`flex flex-col rounded-2xl border border-[#E3DDD3] border-t-4 ${borderTop} bg-[#F5F2EC]/65 p-4 shadow-[0_2px_12px_rgba(5,26,75,0.03)] sm:p-5`}
       >
-        <div className="flex flex-wrap items-start justify-between gap-2 pb-3.5 border-b border-[#E3DDD3]">
+        <div className="flex flex-wrap items-end justify-between gap-2 pb-3.5 border-b border-[#E3DDD3]">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-baseline gap-2">
               <h2 className={`font-display text-2xl font-semibold tracking-tight ${labelColor}`}>
                 {heading}
               </h2>
-              <span className={`rounded px-2 py-0.5 text-[11px] font-semibold ${badgeBg}`}>
-                {groups.length} Exam{groups.length === 1 ? '' : 's'}
+              <span className="text-xs font-medium text-[#6E7684] tabular-nums">
+                · {groups.length} exam{groups.length === 1 ? '' : 's'}
               </span>
             </div>
             <p className="mt-0.5 text-xs text-[#555E6B]">{subtitle}</p>
           </div>
           <div className="text-right text-[11px] text-[#555E6B] tabular-nums">
-            <div className="font-semibold text-[#1C5A3C]">{stats.matched} matched pairs</div>
-            <div>{stats.files} official PDFs</div>
+            <span className="font-semibold text-[#1C5A3C]">{stats.matched} matched</span>
+            <span className="mx-1.5 text-[#C9C0B2]" aria-hidden="true">·</span>
+            <span>{stats.files} PDFs</span>
           </div>
         </div>
 
-        <div className="mt-3.5 space-y-2.5">
+        <div className="mt-3.5 space-y-3">
           {loading ? (
             [0, 1, 2].map((i) => (
               <div
                 key={i}
-                className="space-y-2 rounded-lg border border-[#E3DDD3] bg-white px-4 py-4"
+                className="flex items-center gap-3 rounded-2xl border border-[#E3DDD3] bg-white px-4 py-4"
               >
-                <div className="h-3 w-32 animate-pulse rounded bg-[#F2EFE9]" />
-                <div className="h-4 w-3/4 animate-pulse rounded bg-[#F2EFE9]" />
+                <div className="h-11 w-12 animate-pulse rounded-xl bg-[#F2EFE9]" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-4 w-2/3 animate-pulse rounded bg-[#F2EFE9]" />
+                  <div className="h-3 w-1/2 animate-pulse rounded bg-[#F2EFE9]" />
+                </div>
               </div>
             ))
           ) : groups.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[#C9C0B2] bg-white px-4 py-8 text-center text-xs text-[#6E7684]">
+            <div className="rounded-2xl border border-dashed border-[#C9C0B2] bg-white px-4 py-10 text-center text-xs text-[#6E7684]">
               No matching {board} exam found for current filter.
             </div>
           ) : (
-            groups.map((group) => (
-              <ExamGroupCard
-                key={group.examKey}
-                group={group}
-                expanded={isSearching ? true : Boolean(expandedKeys[group.examKey])}
-                onToggle={() => toggleExam(group.examKey)}
-                onViewPdf={setViewerDoc}
-                onDeleteLocal={handleDeleteLocal}
-              />
-            ))
+            <>
+              {(isSearching ? groups : groups.slice(0, visibleLimits[board])).map((group, idx) => (
+                <ExamGroupCard
+                  key={group.examKey}
+                  group={group}
+                  index={idx}
+                  expanded={isSearching ? true : Boolean(expandedKeys[group.examKey])}
+                  onToggle={toggleExam}
+                  onViewPdf={setViewerDoc}
+                  onDeleteLocal={handleDeleteLocal}
+                />
+              ))}
+              {!isSearching && groups.length > visibleLimits[board] && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setVisibleLimits((prev) => ({
+                      ...prev,
+                      [board]: prev[board] + 24,
+                    }))
+                  }
+                  className="rp-press flex h-11 w-full items-center justify-center rounded-xl border border-[#D6CEC2] bg-white text-xs font-semibold text-[#051A4B] shadow-[0_1px_2px_rgba(5,26,75,0.04)] hover:border-[#051A4B] hover:bg-[#FAF8F4]"
+                >
+                  Load more {board} exams ({groups.length - visibleLimits[board]} remaining)
+                </button>
+              )}
+            </>
           )}
         </div>
       </section>
@@ -467,8 +492,10 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F9F7F3] text-[#181C24]">
+      <AppSplashScreen />
+
       {/* Sticky Minimal Header */}
-      <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3]/95 backdrop-blur-sm">
+      <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3]/98 md:bg-[#F9F7F3]/95 md:backdrop-blur-sm">
         <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6">
           <a
             href="#top"
@@ -479,9 +506,14 @@ export default function App() {
               setPairedOnly(false);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="font-display text-lg font-semibold tracking-tight text-[#181C24] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 font-display text-lg font-semibold tracking-tight text-[#181C24] whitespace-nowrap shrink-0"
           >
-            RajPaper Archive
+            <img
+              src="/brand-logo.png"
+              alt="RajPaper"
+              className="h-8 w-8 rounded-full object-contain shadow-xs shrink-0"
+            />
+            <span>RajPaper</span>
           </a>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -523,35 +555,62 @@ export default function App() {
         </div>
       </header>
 
-      <main id="top" className="mx-auto max-w-[1280px] px-4 pt-6 pb-24 sm:px-6 sm:pt-7 md:pb-14">
-        <div className="flex flex-col gap-1">
-          <h1 className="font-display text-2xl font-medium leading-tight text-[#181C24] sm:text-3xl">
-            RPSC &amp; RSSB Verified Papers &amp; Final Answer Keys
-          </h1>
-          <p className="text-sm text-[#555E6B]">
-            {counts.totalFiles.toLocaleString()} verified PDFs grouped by exam &amp; year (e.g. CET
-            2022, 2024, 2026) — Master Paper, Paper Code &amp; Final Answer Key together.
-          </p>
-        </div>
+      <main id="top" className="mx-auto max-w-[1280px] px-4 pt-4 pb-24 sm:px-6 sm:pt-6 md:pb-14">
+        {/* Premium Royal Navy Hero Card */}
+        <section className="rp-card-enter rp-hero-card rounded-2xl px-5 py-5 text-white shadow-[0_14px_34px_rgba(5,26,75,0.2)] sm:px-7 sm:py-6">
+          <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="max-w-2xl">
+              <div className="rp-gold-line mb-3 h-px w-16 rounded-full" aria-hidden="true" />
+              <h1 className="font-display text-2xl font-medium leading-tight tracking-tight text-white sm:text-[32px]">
+                RPSC &amp; RSSB Verified Papers &amp; Final Answer Keys
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-[#D8E1F0]">
+                Master Question Paper, Paper Code &amp; Final Answer Key grouped cleanly by exam,
+                year &amp; shift — direct official PDFs, zero read limits.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-3 divide-x divide-white/15 rounded-xl bg-white/[0.08] py-3 backdrop-blur-xs shrink-0 sm:min-w-[300px]">
+              <div className="px-3 text-center sm:px-4">
+                <div className="font-display text-xl font-semibold text-white tabular-nums sm:text-2xl">
+                  {counts.totalFiles.toLocaleString()}
+                </div>
+                <div className="mt-0.5 text-[10.5px] font-medium text-[#D8B256]">Official PDFs</div>
+              </div>
+              <div className="px-3 text-center sm:px-4">
+                <div className="font-display text-xl font-semibold text-white tabular-nums sm:text-2xl">
+                  {counts.rpscExams}
+                </div>
+                <div className="mt-0.5 text-[10.5px] font-medium text-[#D8E1F0]">RPSC Exams</div>
+              </div>
+              <div className="px-3 text-center sm:px-4">
+                <div className="font-display text-xl font-semibold text-white tabular-nums sm:text-2xl">
+                  {counts.rssbExams}
+                </div>
+                <div className="mt-0.5 text-[10.5px] font-medium text-[#D8E1F0]">RSSB Exams</div>
+              </div>
+            </div>
+          </div>
+        </section>
 
         {/* Search + Section Switch + Matched Filter */}
         <div className="mt-4 flex flex-col gap-3 lg:flex-row lg:items-center">
           <div className="relative flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#6E7684]" />
+            <Search className="pointer-events-none absolute top-1/2 left-4 h-4 w-4 -translate-y-1/2 text-[#6E7684]" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search exam, year, or paper code (e.g. CET 2024, A15, 134A, D347, RAS, SI)..."
+              placeholder="Search exam, year, or paper code (e.g. CET 2024, A15, RAS, SI)..."
               aria-label="Search exams and paper codes"
-              className="h-11 w-full rounded-md border border-[#C9C0B2] bg-white pr-10 pl-10 text-sm text-[#181C24] placeholder:text-[#6E7684] focus:border-[#1B365D] focus:outline-none"
+              className="h-12 w-full rounded-xl border border-[#D8D0C4] bg-white pr-10 pl-11 text-sm text-[#181C24] shadow-[0_1px_3px_rgba(5,26,75,0.04)] placeholder:text-[#6E7684] transition-shadow focus:border-[#051A4B] focus:shadow-[0_0_0_3px_rgba(5,26,75,0.08)] focus:outline-none"
             />
             {search && (
               <button
                 type="button"
                 onClick={() => setSearch('')}
                 aria-label="Clear search"
-                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-[#6E7684] hover:text-[#181C24]"
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-lg p-1.5 text-[#6E7684] hover:bg-[#F2EFE9] hover:text-[#181C24]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -562,7 +621,7 @@ export default function App() {
             <div
               role="tablist"
               aria-label="Board sections"
-              className="inline-flex rounded-md border border-[#E3DDD3] bg-[#F2EFE9] p-0.5"
+              className="inline-flex rounded-xl border border-[#E3DDD3] bg-[#F2EFE9] p-1"
             >
               {(
                 [
@@ -577,9 +636,9 @@ export default function App() {
                   role="tab"
                   aria-selected={viewMode === tab.id}
                   onClick={() => setViewMode(tab.id)}
-                  className={`h-9 rounded px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`rp-press h-9 rounded-lg px-3 text-xs font-medium whitespace-nowrap ${
                     viewMode === tab.id
-                      ? 'bg-[#181C24] text-white'
+                      ? 'bg-[#051A4B] text-white shadow-xs'
                       : 'text-[#555E6B] hover:text-[#181C24]'
                   }`}
                 >
@@ -592,10 +651,10 @@ export default function App() {
               type="button"
               onClick={() => setPairedOnly((v) => !v)}
               aria-pressed={pairedOnly}
-              className={`inline-flex h-10 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`rp-press inline-flex h-11 items-center gap-1.5 rounded-xl border px-3.5 text-xs font-medium whitespace-nowrap ${
                 pairedOnly
-                  ? 'border-[#1C5A3C] bg-[#1C5A3C] text-white'
-                  : 'border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1C5A3C]'
+                  ? 'border-[#1C5A3C] bg-[#1C5A3C] text-white shadow-xs'
+                  : 'border-[#D8D0C4] bg-white text-[#181C24] hover:border-[#1C5A3C]'
               }`}
             >
               <CheckCircle2 className="h-3.5 w-3.5" />

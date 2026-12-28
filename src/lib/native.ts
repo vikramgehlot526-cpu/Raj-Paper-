@@ -3,6 +3,7 @@ export interface NativeLocalNotificationOptions {
   title: string;
   body: string;
   smallIcon?: string;
+  largeIcon?: string;
   iconColor?: string;
   extra?: Record<string, string>;
 }
@@ -159,7 +160,8 @@ export async function sendNativeLocalNotification(input: {
           title: input.title,
           body: input.body,
           smallIcon: 'ic_stat_rajpaper',
-          iconColor: '#1B365D',
+          largeIcon: 'ic_launcher',
+          iconColor: '#051A4B',
           extra: input.paperUrl ? { paperUrl: input.paperUrl } : {},
         },
       ],
