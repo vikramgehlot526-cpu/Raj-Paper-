@@ -1,5 +1,5 @@
-import { Bell, CheckCircle2, RefreshCw, Search, Upload, X } from 'lucide-react';
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { Bell, CheckCircle2, FolderDown, RefreshCw, Search, Upload, X } from 'lucide-react';
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ArchiveResponse,
   BoardType,
@@ -10,6 +10,7 @@ import type {
 } from '../shared/types.ts';
 import { AlertsDrawer } from './components/AlertsDrawer.tsx';
 import { AppSplashScreen } from './components/AppSplashScreen.tsx';
+import { DownloadsDrawer } from './components/DownloadsDrawer.tsx';
 import { ExamGroupCard } from './components/ExamGroupCard.tsx';
 import { MobileBottomNav, type NavTab } from './components/MobileBottomNav.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
@@ -32,10 +33,17 @@ import {
   urlBase64ToUint8Array,
 } from './lib/pwa.ts';
 import {
+  deleteOfflinePdf,
+  exportNativeSavedCopy,
+  getOfflinePdfList,
   hasNativeLocalNotifications,
+  hasNativePdfEngine,
   isNativeAndroidApp,
   requestNativeNotificationPermission,
   sendNativeLocalNotification,
+  startNativePdfDownload,
+  subscribeNativeDownloadEvents,
+  type NativeOfflinePdfItem,
 } from './lib/native.ts';
 import { getLastClientSyncAt } from './lib/liveClientSync.ts';
 
@@ -57,6 +65,20 @@ export default function App() {
     RSSB: 18,
   });
   const [viewerDoc, setViewerDoc] = useState<ViewerDocument | null>(null);
+
+  // In-APK offline saved PDFs vault
+  const [nativePdfEngine] = useState(() => hasNativePdfEngine());
+  const [showDownloads, setShowDownloads] = useState(false);
+  const [savedItems, setSavedItems] = useState<NativeOfflinePdfItem[]>(() =>
+    hasNativePdfEngine() ? getOfflinePdfList() : []
+  );
+  const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
+  const savedUrlSet = useMemo(() => new Set(savedItems.map((i) => i.url)), [savedItems]);
+
+  const refreshSavedItems = useCallback(() => {
+    if (!hasNativePdfEngine()) return;
+    setSavedItems(getOfflinePdfList());
+  }, []);
 
   // Alerts & Web Push state
   const [showAlerts, setShowAlerts] = useState(false);
@@ -199,18 +221,140 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [loadArchive, loadAlerts]);
 
+  // Global native download progress + Android hardware back button + in-app link intercept
   useEffect(() => {
-    if (!viewerDoc && !showUpload && !showAlerts) return;
+    const unsub = subscribeNativeDownloadEvents((evt) => {
+      if (evt.status === 'start' || evt.status === 'progress') {
+        setDownloadingUrl(evt.url);
+      } else if (evt.status === 'done' || evt.status === 'exported') {
+        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
+        refreshSavedItems();
+        if (evt.status === 'exported') {
+          setNotice('PDF saved inside RajPaper app + Downloads/RajPaper.');
+        }
+      } else if (evt.status === 'error') {
+        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
+        setNotice(evt.error || 'PDF download failed. Tap to retry inside app.');
+      } else if (evt.status === 'cancelled') {
+        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
+      }
+    });
+
+    const w = window as unknown as {
+      __rpHandleBack?: () => boolean;
+      __rpTriggerInAppPdf?: (url: string) => void;
+    };
+    w.__rpHandleBack = () => {
+      if (viewerDoc) {
+        setViewerDoc(null);
+        return true;
+      }
+      if (showDownloads) {
+        setShowDownloads(false);
+        return true;
+      }
+      if (showAlerts) {
+        setShowAlerts(false);
+        return true;
+      }
+      if (showUpload) {
+        setShowUpload(false);
+        return true;
+      }
+      return false;
+    };
+    w.__rpTriggerInAppPdf = (rawUrl: string) => {
+      try {
+        const parsed = new URL(rawUrl);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          parsed.protocol === 'https:' &&
+          (host.endsWith('.rajasthan.gov.in') || host === 'www.educationindialive.com')
+        ) {
+          setViewerDoc({
+            title: 'Official PDF Document',
+            subtitle: 'Opened inside RajPaper',
+            board: host.includes('rpsc') ? 'RPSC' : 'RSSB',
+            docKind: 'qp',
+            url: parsed.href,
+          });
+        }
+      } catch {
+        // Ignore invalid URL
+      }
+    };
+
+    return () => {
+      unsub();
+    };
+  }, [viewerDoc, showDownloads, showAlerts, showUpload, refreshSavedItems]);
+
+  const handleDownloadInApp = useCallback(
+    (doc: ViewerDocument) => {
+      if (!hasNativePdfEngine()) {
+        setViewerDoc(doc);
+        return;
+      }
+      const yearMatch = (doc.subtitle || '').match(/\b(20\d{2})\b/);
+      const yr = yearMatch ? parseInt(yearMatch[1], 10) : 2026;
+      const res = startNativePdfDownload({
+        url: doc.url,
+        title: doc.title,
+        board: doc.board,
+        docKind: doc.docKind,
+        paperCode: doc.paperCode,
+        year: yr,
+        savePublicCopy: true,
+      });
+      if (res === 'cached') {
+        setNotice('PDF already saved inside RajPaper & exported to Downloads/RajPaper.');
+        refreshSavedItems();
+      } else if (res === 'started') {
+        setDownloadingUrl(doc.url);
+        setNotice('Downloading PDF inside RajPaper…');
+      } else if (res === 'blocked') {
+        setNotice('Untrusted PDF URL blocked.');
+      }
+    },
+    [refreshSavedItems]
+  );
+
+  const handleDeleteOffline = useCallback(
+    (url: string) => {
+      deleteOfflinePdf(url);
+      refreshSavedItems();
+      setNotice('Removed PDF from offline app storage.');
+    },
+    [refreshSavedItems]
+  );
+
+  const handleExportOfflineCopy = useCallback((item: NativeOfflinePdfItem) => {
+    const ok = exportNativeSavedCopy({
+      url: item.url,
+      title: item.title,
+      board: item.board,
+      paperCode: item.paperCode,
+    });
+    setNotice(
+      ok
+        ? 'Copy saved to Phone Downloads/RajPaper!'
+        : 'Already saved offline inside RajPaper app.'
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!viewerDoc && !showUpload && !showAlerts && !showDownloads) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setViewerDoc(null);
         setShowUpload(false);
         setShowAlerts(false);
+        setShowDownloads(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewerDoc, showUpload, showAlerts]);
+  }, [viewerDoc, showUpload, showAlerts, showDownloads]);
 
   const handleOpenAlerts = () => {
     setShowAlerts(true);
@@ -463,9 +607,12 @@ export default function App() {
                   key={group.examKey}
                   group={group}
                   index={idx}
+                  savedUrls={savedUrlSet}
+                  downloadingUrl={downloadingUrl}
                   expanded={isSearching ? true : Boolean(expandedKeys[group.examKey])}
                   onToggle={toggleExam}
                   onViewPdf={setViewerDoc}
+                  onDownloadInApp={nativePdfEngine ? handleDownloadInApp : undefined}
                   onDeleteLocal={handleDeleteLocal}
                 />
               ))}
@@ -520,6 +667,26 @@ export default function App() {
             <PWAInstallButton />
             <button
               type="button"
+              onClick={() => {
+                refreshSavedItems();
+                setShowAlerts(false);
+                setShowUpload(false);
+                setShowDownloads(true);
+              }}
+              aria-label="Saved offline PDFs"
+              title="Saved & Offline PDFs"
+              className="relative hidden md:inline-flex h-9 items-center gap-1.5 rounded-md border border-[#C9C0B2] bg-white px-2.5 text-xs font-medium text-[#181C24] hover:border-[#1C5A3C] hover:text-[#1C5A3C] shrink-0"
+            >
+              <FolderDown className="h-3.5 w-3.5" />
+              <span>Saved</span>
+              {savedItems.length > 0 && (
+                <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#1C5A3C] px-1 text-[9px] font-bold text-white">
+                  {Math.min(99, savedItems.length)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={handleOpenAlerts}
               aria-label="New paper alerts and push notifications"
               className="relative hidden md:inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
@@ -530,6 +697,17 @@ export default function App() {
                   {Math.min(99, alerts.length - seenAlertsCount)}
                 </span>
               )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUError(null);
+                setShowUpload(true);
+              }}
+              aria-label="Upload PDF"
+              className="inline-flex md:hidden h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#051A4B] hover:border-[#051A4B] shrink-0"
+            >
+              <Upload className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
@@ -546,7 +724,7 @@ export default function App() {
                 setUError(null);
                 setShowUpload(true);
               }}
-              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-md bg-[#1B365D] px-3 text-xs font-medium text-white hover:bg-[#142947] whitespace-nowrap shrink-0"
+              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-md bg-[#051A4B] px-3 text-xs font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap shrink-0"
             >
               <Upload className="h-3.5 w-3.5" />
               <span>Upload</span>
@@ -737,8 +915,32 @@ export default function App() {
         </footer>
       </main>
 
-      {/* Unified In-App PDF Viewer (Official RSSB/RPSC + Local Uploads) */}
-      {viewerDoc && <PdfViewerModal doc={viewerDoc} onClose={() => setViewerDoc(null)} />}
+      {/* Unified In-App PDF Viewer (Native Android PdfRenderer inside APK + Web Fallback) */}
+      {viewerDoc && (
+        <PdfViewerModal
+          doc={viewerDoc}
+          onClose={() => setViewerDoc(null)}
+          onSavedChange={refreshSavedItems}
+        />
+      )}
+
+      {/* Saved / Offline PDFs Library Drawer (everything stays inside RajPaper.apk) */}
+      <DownloadsDrawer
+        open={showDownloads}
+        isNativeEngine={nativePdfEngine}
+        items={savedItems}
+        onClose={() => setShowDownloads(false)}
+        onViewPdf={(doc) => {
+          setShowDownloads(false);
+          setViewerDoc(doc);
+        }}
+        onExportCopy={handleExportOfflineCopy}
+        onDelete={handleDeleteOffline}
+        onOpenUpload={() => {
+          setUError(null);
+          setShowUpload(true);
+        }}
+      />
 
       {/* Alerts & Web Push Notifications Drawer */}
       <AlertsDrawer
@@ -753,6 +955,7 @@ export default function App() {
         pushBusy={pushBusy}
         pushMessage={pushMessage}
         syncing={syncing}
+        savedUrls={savedUrlSet}
         onTogglePush={handleTogglePush}
         onSendTest={handleSendTestPush}
         onSyncNow={handleSync}
@@ -760,31 +963,36 @@ export default function App() {
           setShowAlerts(false);
           setViewerDoc(doc);
         }}
+        onDownloadInApp={nativePdfEngine ? handleDownloadInApp : undefined}
       />
 
       <OfflineIndicator />
 
       <MobileBottomNav
         activeTab={
-          (showAlerts ? 'ALERTS' : showUpload ? 'UPLOAD' : viewMode) as NavTab
+          (showAlerts ? 'ALERTS' : showDownloads ? 'SAVED' : viewMode) as NavTab
         }
         unreadAlerts={Math.max(0, alerts.length - seenAlertsCount)}
+        savedCount={savedItems.length}
         rpscCount={counts.rpscExams}
         rssbCount={counts.rssbExams}
         onSelectView={(mode) => {
           setShowAlerts(false);
+          setShowDownloads(false);
           setShowUpload(false);
           setViewMode(mode);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
+        onOpenSaved={() => {
+          refreshSavedItems();
+          setShowAlerts(false);
+          setShowUpload(false);
+          setShowDownloads(true);
+        }}
         onOpenAlerts={() => {
+          setShowDownloads(false);
           setShowUpload(false);
           handleOpenAlerts();
-        }}
-        onOpenUpload={() => {
-          setShowAlerts(false);
-          setUError(null);
-          setShowUpload(true);
         }}
       />
 

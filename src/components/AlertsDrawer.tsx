@@ -1,6 +1,6 @@
-import { Bell, BellOff, BellRing, CheckCircle2, Download, Eye, RefreshCw, X } from 'lucide-react';
+import { Bell, BellOff, BellRing, Check, CheckCircle2, Download, Eye, RefreshCw, X } from 'lucide-react';
 import type { PaperNotification, ViewerDocument } from '../../shared/types.ts';
-import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
+import { hasNativePdfEngine, isNativeAndroidApp } from '../lib/native.ts';
 
 interface AlertsDrawerProps {
   open: boolean;
@@ -14,10 +14,12 @@ interface AlertsDrawerProps {
   pushBusy: boolean;
   pushMessage: string | null;
   syncing: boolean;
+  savedUrls?: Set<string>;
   onTogglePush: () => void;
   onSendTest: () => void;
   onSyncNow: () => void;
   onViewPdf: (doc: ViewerDocument) => void;
+  onDownloadInApp?: (doc: ViewerDocument) => void;
 }
 
 function formatTimeAgo(iso: string | null): string {
@@ -42,10 +44,12 @@ export function AlertsDrawer({
   pushBusy,
   pushMessage,
   syncing,
+  savedUrls,
   onTogglePush,
   onSendTest,
   onSyncNow,
   onViewPdf,
+  onDownloadInApp,
 }: AlertsDrawerProps) {
   if (!open) return null;
 
@@ -210,26 +214,58 @@ export function AlertsDrawer({
                           paperCode: item.paperCode,
                         })
                       }
-                      className="inline-flex h-7 items-center gap-1 rounded bg-[#1B365D] px-2.5 text-[11px] font-medium text-white hover:bg-[#142947]"
+                      className="inline-flex h-7 items-center gap-1 rounded bg-[#051A4B] px-2.5 text-[11px] font-medium text-white hover:bg-[#0B2A70]"
                     >
                       <Eye className="h-3 w-3" />
                       <span>View PDF</span>
                     </button>
-                    <a
-                      href={item.url}
-                      onClick={(e) => {
-                        if (isNativeAndroidApp()) {
-                          e.preventDefault();
-                          void openExternalUrl(item.url);
-                        }
-                      }}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex h-7 items-center gap-1 rounded border border-[#C9C0B2] bg-white px-2.5 text-[11px] font-medium text-[#181C24] hover:border-[#181C24]"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span>Download</span>
-                    </a>
+                    {onDownloadInApp && (hasNativePdfEngine() || isNativeAndroidApp()) ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const docPayload: ViewerDocument = {
+                            title: `${item.familyName} — ${item.paperLabel}`,
+                            subtitle: `${item.year}`,
+                            board: item.board,
+                            docKind: item.docKind,
+                            url: item.url,
+                            paperCode: item.paperCode,
+                          };
+                          if (savedUrls?.has(item.url)) {
+                            onViewPdf(docPayload);
+                          } else {
+                            onDownloadInApp(docPayload);
+                          }
+                        }}
+                        className={`inline-flex h-7 items-center gap-1 rounded px-2.5 text-[11px] font-medium ${
+                          savedUrls?.has(item.url)
+                            ? 'bg-[#1C5A3C] text-white'
+                            : 'border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#181C24]'
+                        }`}
+                      >
+                        {savedUrls?.has(item.url) ? (
+                          <>
+                            <Check className="h-3 w-3" />
+                            <span>Saved</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3 w-3" />
+                            <span>Download</span>
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <a
+                        href={item.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-7 items-center gap-1 rounded border border-[#C9C0B2] bg-white px-2.5 text-[11px] font-medium text-[#181C24] hover:border-[#181C24]"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>Download</span>
+                      </a>
+                    )}
                   </div>
                 </article>
               );

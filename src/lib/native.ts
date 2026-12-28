@@ -184,3 +184,204 @@ export async function openExternalUrl(url: string): Promise<void> {
   }
   window.open(url, '_blank', 'noopener,noreferrer');
 }
+
+// ── Native In-APK PDF Engine & Offline Vault (window.RajPaperNative) ─────────
+
+export interface NativeOfflinePdfItem {
+  url: string;
+  hash: string;
+  title: string;
+  board: 'RPSC' | 'RSSB';
+  docKind: 'qp' | 'prov' | 'final';
+  paperCode?: string;
+  year: number;
+  sizeBytes: number;
+  pageCount: number;
+  savedAt: number;
+}
+
+export interface NativePdfInfo {
+  ok: boolean;
+  pageCount: number;
+  sizeBytes: number;
+  defaultRatio: number;
+  ratios: number[];
+  error?: string;
+}
+
+export interface NativeDownloadEvent {
+  url: string;
+  status: 'start' | 'progress' | 'done' | 'exported' | 'cancelled' | 'error';
+  percent: number;
+  loaded: number;
+  total: number;
+  error?: string;
+}
+
+interface RajPaperNativeBridge {
+  isAvailable?: () => boolean;
+  hasOffline?: (url: string) => boolean;
+  getOfflineListJson?: () => string;
+  getPdfInfo?: (url: string) => string;
+  downloadPdf?: (
+    url: string,
+    title: string,
+    board: string,
+    docKind: string,
+    paperCode: string,
+    year: number,
+    savePublicCopy: boolean
+  ) => string;
+  exportSavedCopy?: (url: string, title: string, board: string, paperCode: string) => boolean;
+  deleteOffline?: (url: string) => boolean;
+  cancelDownload?: (url: string) => void;
+}
+
+type DownloadListener = (evt: NativeDownloadEvent) => void;
+const downloadListeners = new Set<DownloadListener>();
+
+function ensureGlobalDownloadHook(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as { __rpDownloadEvent?: (evt: NativeDownloadEvent) => void };
+  if (!w.__rpDownloadEvent) {
+    w.__rpDownloadEvent = (evt: NativeDownloadEvent) => {
+      for (const fn of downloadListeners) {
+        try {
+          fn(evt);
+        } catch {
+          // Ignore single listener failure
+        }
+      }
+    };
+  }
+}
+
+export function subscribeNativeDownloadEvents(fn: DownloadListener): () => void {
+  ensureGlobalDownloadHook();
+  downloadListeners.add(fn);
+  return () => {
+    downloadListeners.delete(fn);
+  };
+}
+
+function getNativePdfBridge(): RajPaperNativeBridge | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as { RajPaperNative?: RajPaperNativeBridge }).RajPaperNative;
+}
+
+export function hasNativePdfEngine(): boolean {
+  const b = getNativePdfBridge();
+  if (!b) return false;
+  try {
+    return typeof b.isAvailable === 'function' ? Boolean(b.isAvailable()) : Boolean(b.downloadPdf);
+  } catch {
+    return false;
+  }
+}
+
+export function hasOfflinePdf(url: string): boolean {
+  const b = getNativePdfBridge();
+  if (!b?.hasOffline || !url) return false;
+  try {
+    return Boolean(b.hasOffline(url));
+  } catch {
+    return false;
+  }
+}
+
+export function getOfflinePdfList(): NativeOfflinePdfItem[] {
+  const b = getNativePdfBridge();
+  if (!b?.getOfflineListJson) return [];
+  try {
+    const parsed = JSON.parse(b.getOfflineListJson());
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as NativeOfflinePdfItem[]).sort((a, c) => (c.savedAt || 0) - (a.savedAt || 0));
+  } catch {
+    return [];
+  }
+}
+
+export function getNativePdfInfo(url: string): NativePdfInfo | null {
+  const b = getNativePdfBridge();
+  if (!b?.getPdfInfo) return null;
+  try {
+    const parsed = JSON.parse(b.getPdfInfo(url)) as NativePdfInfo;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function startNativePdfDownload(input: {
+  url: string;
+  title: string;
+  board: string;
+  docKind: string;
+  paperCode?: string;
+  year?: number;
+  savePublicCopy?: boolean;
+}): 'started' | 'cached' | 'running' | 'blocked' | 'unavailable' {
+  ensureGlobalDownloadHook();
+  const b = getNativePdfBridge();
+  if (!b?.downloadPdf) return 'unavailable';
+  try {
+    const res = b.downloadPdf(
+      input.url,
+      input.title,
+      input.board,
+      input.docKind,
+      input.paperCode || '',
+      input.year || 2026,
+      Boolean(input.savePublicCopy)
+    );
+    if (res === 'cached' || res === 'running' || res === 'blocked' || res === 'started') {
+      return res;
+    }
+    return 'started';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+export function cancelNativePdfDownload(url: string): void {
+  try {
+    getNativePdfBridge()?.cancelDownload?.(url);
+  } catch {
+    // Ignore
+  }
+}
+
+export function exportNativeSavedCopy(input: {
+  url: string;
+  title: string;
+  board: string;
+  paperCode?: string;
+}): boolean {
+  const b = getNativePdfBridge();
+  if (!b?.exportSavedCopy) return false;
+  try {
+    return Boolean(b.exportSavedCopy(input.url, input.title, input.board, input.paperCode || ''));
+  } catch {
+    return false;
+  }
+}
+
+export function deleteOfflinePdf(url: string): boolean {
+  const b = getNativePdfBridge();
+  if (!b?.deleteOffline) return false;
+  try {
+    return Boolean(b.deleteOffline(url));
+  } catch {
+    return false;
+  }
+}
+
+export function getNativePdfPageUrl(url: string, pageIndex: number, widthPx: number): string {
+  const w = Math.max(360, Math.min(2048, Math.round(widthPx)));
+  return `https://localhost/__rp_pdf/page?url=${encodeURIComponent(url)}&page=${pageIndex}&w=${w}`;
+}
+
+export function getNativePdfFileUrl(url: string): string {
+  return `https://localhost/__rp_pdf/file?url=${encodeURIComponent(url)}`;
+}
+

@@ -1,15 +1,18 @@
-import { CheckCircle2, ChevronDown, Download, Eye, FileText, Trash2 } from 'lucide-react';
+import { Check, CheckCircle2, ChevronDown, Download, Eye, FileText, Loader2, Trash2 } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
 import type { ExamGroup, PairedPaper, UploadDocKind, ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
-import { isNativeAndroidApp, openExternalUrl } from '../lib/native.ts';
+import { hasNativePdfEngine, isNativeAndroidApp } from '../lib/native.ts';
 
 interface ExamGroupCardProps {
   group: ExamGroup;
   expanded: boolean;
   index?: number;
+  savedUrls?: Set<string>;
+  downloadingUrl?: string | null;
   onToggle: (examKey: string) => void;
   onViewPdf: (doc: ViewerDocument) => void;
+  onDownloadInApp?: (doc: ViewerDocument) => void;
   onDeleteLocal: (id: string) => void;
 }
 
@@ -135,8 +138,11 @@ const ExamGroupCardImpl = ({
   group,
   expanded,
   index = 0,
+  savedUrls,
+  downloadingUrl,
   onToggle,
   onViewPdf,
+  onDownloadInApp,
   onDeleteLocal,
 }: ExamGroupCardProps) => {
   const [selectedYear, setSelectedYear] = useState<number | 'ALL'>('ALL');
@@ -220,42 +226,83 @@ const ExamGroupCardImpl = ({
       label: string,
       primaryClass: string,
       icon?: 'file' | 'check'
-    ) => (
-      <div className="rp-press inline-flex overflow-hidden rounded-xl shadow-[0_1px_2px_rgba(5,26,75,0.08)]">
-        <button
-          type="button"
-          onClick={() => openDoc(docKind, url)}
-          className={`inline-flex h-9 items-center justify-center gap-1.5 px-3 text-[11.5px] font-medium transition-colors whitespace-nowrap ${primaryClass}`}
-        >
-          {icon === 'file' && <FileText className="h-3.5 w-3.5 shrink-0" />}
-          {icon === 'check' && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
-          <span>{label}</span>
-          <Eye className="h-3 w-3 opacity-80 shrink-0" />
-        </button>
-        <a
-          href={isLocal ? `${url}?download=1` : url}
-          onClick={(e) => {
-            if (!isLocal && isNativeAndroidApp()) {
-              e.preventDefault();
-              void openExternalUrl(url);
-            }
-          }}
-          target={isLocal ? undefined : '_blank'}
-          rel={isLocal ? undefined : 'noopener noreferrer'}
-          download={isLocal ? true : undefined}
-          aria-label={`Download ${label}`}
-          title={`Download ${label} PDF`}
-          className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
-            docKind === 'prov'
-              ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
-              : 'border-white/20 text-white hover:brightness-90 ' +
-                (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
-          }`}
-        >
-          <Download className="h-3.5 w-3.5 shrink-0" />
-        </a>
-      </div>
-    );
+    ) => {
+      const docPayload: ViewerDocument = {
+        title: `${paper.familyName} — ${paper.paperLabel}`,
+        subtitle: `${paper.year}`,
+        board: paper.board,
+        docKind,
+        url,
+        isLocalUpload: isLocal,
+        localUploadId: paper.localUploadId,
+        paperCode: paper.paperCode,
+      };
+      const isSavedOffline = !isLocal && Boolean(savedUrls?.has(url));
+      const isDownloadingThis = !isLocal && downloadingUrl === url;
+      const useInAppDl = !isLocal && Boolean(onDownloadInApp) && (hasNativePdfEngine() || isNativeAndroidApp());
+
+      return (
+        <div className="rp-press inline-flex overflow-hidden rounded-xl shadow-[0_1px_2px_rgba(5,26,75,0.08)]">
+          <button
+            type="button"
+            onClick={() => openDoc(docKind, url)}
+            className={`inline-flex h-9 items-center justify-center gap-1.5 px-3 text-[11.5px] font-medium transition-colors whitespace-nowrap ${primaryClass}`}
+          >
+            {icon === 'file' && <FileText className="h-3.5 w-3.5 shrink-0" />}
+            {icon === 'check' && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+            <span>{label}</span>
+            <Eye className="h-3 w-3 opacity-80 shrink-0" />
+          </button>
+          {useInAppDl ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (isSavedOffline) {
+                  openDoc(docKind, url);
+                } else {
+                  onDownloadInApp?.(docPayload);
+                }
+              }}
+              aria-label={isSavedOffline ? `Open saved ${label}` : `Download ${label} in app`}
+              title={isSavedOffline ? 'Saved offline — tap to open in app' : `Download ${label} inside RajPaper`}
+              className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
+                isSavedOffline
+                  ? 'border-white/25 bg-[#1C5A3C] text-white'
+                  : docKind === 'prov'
+                    ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
+                    : 'border-white/20 text-white hover:brightness-90 ' +
+                      (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
+              }`}
+            >
+              {isDownloadingThis ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : isSavedOffline ? (
+                <Check className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Download className="h-3.5 w-3.5 shrink-0" />
+              )}
+            </button>
+          ) : (
+            <a
+              href={isLocal ? `${url}?download=1` : url}
+              target={isLocal ? undefined : '_blank'}
+              rel={isLocal ? undefined : 'noopener noreferrer'}
+              download={isLocal ? true : undefined}
+              aria-label={`Download ${label}`}
+              title={`Download ${label} PDF`}
+              className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
+                docKind === 'prov'
+                  ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
+                  : 'border-white/20 text-white hover:brightness-90 ' +
+                    (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
+              }`}
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+            </a>
+          )}
+        </div>
+      );
+    };
 
     return (
       <div key={paper.id} className="flex flex-col gap-2 bg-white px-3.5 py-3">

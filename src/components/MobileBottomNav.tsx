@@ -1,25 +1,27 @@
-import { Bell, Building2, Landmark, LayoutGrid, Upload } from 'lucide-react';
+import { Bell, Building2, FolderDown, Landmark, LayoutGrid } from 'lucide-react';
 
-export type NavTab = 'BOTH' | 'RPSC' | 'RSSB' | 'ALERTS' | 'UPLOAD';
+export type NavTab = 'BOTH' | 'RPSC' | 'RSSB' | 'SAVED' | 'ALERTS';
 
 interface MobileBottomNavProps {
   activeTab: NavTab;
   unreadAlerts: number;
+  savedCount: number;
   rpscCount: number;
   rssbCount: number;
   onSelectView: (mode: 'BOTH' | 'RPSC' | 'RSSB') => void;
+  onOpenSaved: () => void;
   onOpenAlerts: () => void;
-  onOpenUpload: () => void;
 }
 
 export function MobileBottomNav({
   activeTab,
   unreadAlerts,
+  savedCount,
   rpscCount,
   rssbCount,
   onSelectView,
+  onOpenSaved,
   onOpenAlerts,
-  onOpenUpload,
 }: MobileBottomNavProps) {
   const items: Array<{
     id: NavTab;
@@ -29,6 +31,7 @@ export function MobileBottomNav({
     activeColor: string;
     barColor: string;
     badge?: number;
+    badgeClass?: string;
     onClick: () => void;
   }> = [
     {
@@ -44,8 +47,8 @@ export function MobileBottomNav({
       label: 'RPSC',
       sublabel: rpscCount > 0 ? String(rpscCount) : undefined,
       icon: Landmark,
-      activeColor: 'text-[#1B365D]',
-      barColor: 'bg-[#1B365D]',
+      activeColor: 'text-[#051A4B]',
+      barColor: 'bg-[#051A4B]',
       onClick: () => onSelectView('RPSC'),
     },
     {
@@ -58,21 +61,24 @@ export function MobileBottomNav({
       onClick: () => onSelectView('RSSB'),
     },
     {
+      id: 'SAVED',
+      label: 'Saved',
+      icon: FolderDown,
+      activeColor: 'text-[#1C5A3C]',
+      barColor: 'bg-[#1C5A3C]',
+      badge: savedCount > 0 ? Math.min(99, savedCount) : undefined,
+      badgeClass: 'bg-[#1C5A3C]',
+      onClick: onOpenSaved,
+    },
+    {
       id: 'ALERTS',
       label: 'Alerts',
       icon: Bell,
       activeColor: 'text-[#9A4B26]',
       barColor: 'bg-[#9A4B26]',
       badge: unreadAlerts > 0 ? Math.min(99, unreadAlerts) : undefined,
+      badgeClass: 'bg-[#9A4B26]',
       onClick: onOpenAlerts,
-    },
-    {
-      id: 'UPLOAD',
-      label: 'Upload',
-      icon: Upload,
-      activeColor: 'text-[#1B365D]',
-      barColor: 'bg-[#1B365D]',
-      onClick: onOpenUpload,
     },
   ];
 
@@ -104,7 +110,11 @@ export function MobileBottomNav({
               <span className="relative flex h-6 w-6 items-center justify-center">
                 <Icon className="h-[19px] w-[19px]" strokeWidth={isActive ? 2.2 : 1.75} />
                 {item.badge !== undefined && (
-                  <span className="absolute -top-1 -right-2 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#9A4B26] px-1 text-[9px] font-bold leading-none text-white">
+                  <span
+                    className={`absolute -top-1 -right-2 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9px] font-bold leading-none text-white ${
+                      item.badgeClass || 'bg-[#9A4B26]'
+                    }`}
+                  >
                     {item.badge}
                   </span>
                 )}

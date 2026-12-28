@@ -11,6 +11,9 @@
     "webContentsDebuggingEnabled": false
   },
   "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    },
     "LocalNotifications": {
       "smallIcon": "ic_stat_rajpaper",
       "iconColor": "#051A4B"

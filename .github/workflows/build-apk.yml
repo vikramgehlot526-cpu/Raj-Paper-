@@ -89,9 +89,10 @@ jobs:
           body: |
             Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
 
+            - 100% in-app native Android PDF engine (`PdfRenderer` + streaming downloader with live progress bar — zero external browser redirects)
+            - Built-in **Saved & Offline PDFs** tab (downloaded papers stay inside RajPaper, open offline in 0ms, and save a copy to `Downloads/RajPaper`)
             - Custom royal navy & gold **RP** logo across app icon, adaptive icon, splash screen, header & top notifications
-            - Mobile bottom navigation (**All**, **RPSC**, **RSSB**, **Alerts**, **Upload**)
-            - Built-in PDF.js viewer (loads official PDFs directly inside the app with zoom & page numbers)
+            - Mobile bottom navigation (**All**, **RPSC**, **RSSB**, **Saved**, **Alerts**) + hardware back button handling
             - Direct standalone live sync from official RSSB/RPSC feeds with alerts & 6-hour auto-check
           files: RajPaper.apk
           prerelease: false

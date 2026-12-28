@@ -1,15 +1,40 @@
-import { Check, Copy, Download, ExternalLink, FileText, Loader2, RefreshCw, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileText,
+  Loader2,
+  RefreshCw,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { ViewerDocument } from '../../shared/types.ts';
-import { hasNativeHttp, isNativeAndroidApp, nativeHttpGetBytes, openExternalUrl } from '../lib/native.ts';
+import { formatFileSize } from '../lib/api.ts';
+import {
+  cancelNativePdfDownload,
+  exportNativeSavedCopy,
+  getNativePdfInfo,
+  getNativePdfPageUrl,
+  hasNativePdfEngine,
+  hasOfflinePdf,
+  isNativeAndroidApp,
+  startNativePdfDownload,
+  subscribeNativeDownloadEvents,
+  type NativePdfInfo,
+} from '../lib/native.ts';
 
 interface PdfViewerModalProps {
   doc: ViewerDocument;
   onClose: () => void;
+  onSavedChange?: () => void;
 }
 
-type ViewerStatus = 'loading' | 'canvas' | 'direct' | 'error';
+type ViewerStatus = 'loading' | 'native' | 'canvas' | 'direct' | 'error';
 
 const NO_CORS_GOV_HOSTS = new Set([
   'rpsc.rajasthan.gov.in',
@@ -17,7 +42,7 @@ const NO_CORS_GOV_HOSTS = new Set([
   'rsmssb.rajasthan.gov.in',
 ]);
 
-// Tiny bounded in-memory cache (max 3 PDFs / 25 MB) so reopening a recently viewed PDF is instant (0ms)
+// Tiny bounded in-memory cache for local uploads / web fallback
 const MAX_CACHE_BYTES = 25 * 1024 * 1024;
 const pdfByteCache = new Map<string, Uint8Array>();
 
@@ -49,21 +74,47 @@ function setCachedPdf(url: string, bytes: Uint8Array): void {
   }
 }
 
-export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
+export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalProps) {
   const isLocal = Boolean(doc.isLocalUpload && doc.localUploadId);
   const directUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf` : doc.url;
   const downloadUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf?download=1` : doc.url;
+  const useNativeEngine = !isLocal && hasNativePdfEngine();
 
   const [status, setStatus] = useState<ViewerStatus>('loading');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [pageCount, setPageCount] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
+  const [nativeInfo, setNativeInfo] = useState<NativePdfInfo | null>(null);
+  const [dlPercent, setDlPercent] = useState<number>(0);
+  const [dlLoaded, setDlLoaded] = useState<number>(0);
+  const [dlTotal, setDlTotal] = useState<number>(0);
+  const [savedOffline, setSavedOffline] = useState<boolean>(false);
+  const [toast, setToast] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window === 'undefined' ? 390 : window.innerWidth
+  );
 
   const pagesContainerRef = useRef<HTMLDivElement | null>(null);
   const renderTaskIdRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = (msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
+  };
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const kindLabel =
     doc.docKind === 'final'
@@ -72,8 +123,106 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         ? 'Provisional / Model Key'
         : 'Master Question Paper';
 
-  // Step 1: Load PDF bytes instantaneously from cache, or fetch natively inside Android APK
+  const sourceHost = useMemo(() => {
+    try {
+      return new URL(doc.url).hostname;
+    } catch {
+      return doc.board === 'RPSC' ? 'rpsc.rajasthan.gov.in' : 'rssb.rajasthan.gov.in';
+    }
+  }, [doc.board, doc.url]);
+
+  const parsedYear = useMemo(() => {
+    const m = (doc.subtitle || '').match(/\b(20\d{2})\b/);
+    return m ? parseInt(m[1], 10) : 2026;
+  }, [doc.subtitle]);
+
+  // ── PATH A: NATIVE ANDROID IN-APK PDF ENGINE (100% inside APK, offline vault + PdfRenderer) ──
   useEffect(() => {
+    if (!useNativeEngine) return;
+    let cancelled = false;
+
+    const loadNativeInfo = () => {
+      const info = getNativePdfInfo(doc.url);
+      if (cancelled) return;
+      if (!info || !info.ok || !info.pageCount) {
+        setErrorMsg(info?.error || 'Could not open this PDF file.');
+        setStatus('error');
+        return;
+      }
+      setNativeInfo(info);
+      setPageCount(info.pageCount);
+      setSavedOffline(true);
+      setErrorMsg(null);
+      setStatus('native');
+      onSavedChange?.();
+    };
+
+    // Instant 0ms offline open if already saved inside RajPaper.apk!
+    if (hasOfflinePdf(doc.url)) {
+      loadNativeInfo();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setStatus('loading');
+    setErrorMsg(null);
+    setNativeInfo(null);
+    setPageCount(0);
+    setDlPercent(2);
+    setDlLoaded(0);
+    setDlTotal(0);
+
+    const unsub = subscribeNativeDownloadEvents((evt) => {
+      if (cancelled || evt.url !== doc.url) return;
+      if (evt.status === 'start' || evt.status === 'progress') {
+        setDlPercent(evt.percent);
+        setDlLoaded(evt.loaded || 0);
+        setDlTotal(evt.total || 0);
+      } else if (evt.status === 'done' || evt.status === 'exported') {
+        setDlPercent(100);
+        if (evt.status === 'exported') {
+          showToast('Saved inside RajPaper + Downloads/RajPaper');
+        }
+        loadNativeInfo();
+      } else if (evt.status === 'cancelled') {
+        setErrorMsg('Download cancelled.');
+        setStatus('error');
+      } else if (evt.status === 'error') {
+        setErrorMsg(evt.error || 'Official server did not respond. Please retry.');
+        setStatus('error');
+      }
+    });
+
+    const startRes = startNativePdfDownload({
+      url: doc.url,
+      title: doc.title,
+      board: doc.board,
+      docKind: doc.docKind,
+      paperCode: doc.paperCode,
+      year: parsedYear,
+      savePublicCopy: false,
+    });
+
+    if (startRes === 'cached') {
+      loadNativeInfo();
+    } else if (startRes === 'blocked') {
+      setErrorMsg('This PDF link is not from an allowed official board host.');
+      setStatus('error');
+    } else if (startRes === 'unavailable') {
+      setErrorMsg('Native PDF engine is unavailable.');
+      setStatus('error');
+    }
+
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [useNativeEngine, doc.url, doc.title, doc.board, doc.docKind, doc.paperCode, parsedYear, attempt, onSavedChange]);
+
+  // ── PATH B: WEB BROWSER / LOCAL UPLOAD (pdfjs-dist canvas or instant direct card) ──────────
+  useEffect(() => {
+    if (useNativeEngine) return;
     let cancelled = false;
     let controller: AbortController | null = null;
     const safeUrl = (() => {
@@ -91,7 +240,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       }
     })();
 
-    // Fast path: on web browsers, Rajasthan .gov.in servers lack CORS headers — show clean Official PDF Ready card INSTANTLY (0ms wait!)
+    // Fast path: on web browsers, Rajasthan .gov.in servers lack CORS headers — show clean card instantly (0ms)
     if (!isLocal && !isNativeAndroidApp() && NO_CORS_GOV_HOSTS.has(host) && attempt === 0) {
       setStatus('direct');
       setErrorMsg(null);
@@ -100,7 +249,6 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       return;
     }
 
-    // Fast path: instant 0ms reopen if PDF is already in memory cache
     const cacheKey = isLocal ? directUrl : safeUrl;
     const cached = getCachedPdf(cacheKey);
     if (cached && attempt === 0) {
@@ -127,12 +275,9 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           } finally {
             window.clearTimeout(t);
           }
-        } else if (hasNativeHttp()) {
-          bytes = await nativeHttpGetBytes(safeUrl, 18000);
         } else {
-          // Non-gov.in web fetch with tight 6s timeout so UI never hangs
           controller = new AbortController();
-          const t = window.setTimeout(() => controller?.abort(), 6000);
+          const t = window.setTimeout(() => controller?.abort(), 8000);
           try {
             const res = await fetch(safeUrl, { mode: 'cors', signal: controller.signal });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -142,7 +287,6 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           }
         }
 
-        // Basic PDF header verification
         if (bytes.length < 5) {
           throw new Error('Official server returned an empty PDF.');
         }
@@ -164,7 +308,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Could not load PDF right now. Check internet or tap Download.'
+            : 'Could not load PDF right now. Please tap Retry.'
         );
         setStatus('error');
       }
@@ -174,9 +318,9 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       cancelled = true;
       if (controller) controller.abort();
     };
-  }, [directUrl, doc.url, isLocal, attempt]);
+  }, [useNativeEngine, directUrl, doc.url, isLocal, attempt]);
 
-  // Step 2: Render scrollable PDF pages lazily via IntersectionObserver so large 50+ page PDFs never freeze Android
+  // Render pdfjs-dist canvas pages for Path B
   const parsedPdfRef = useRef<{
     bytes: Uint8Array;
     doc: { numPages: number; getPage: (n: number) => Promise<any> };
@@ -193,7 +337,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
   }, []);
 
   useEffect(() => {
-    if (!pdfBytes || !pagesContainerRef.current) return;
+    if (useNativeEngine || !pdfBytes || !pagesContainerRef.current) return;
     const container = pagesContainerRef.current;
     const scrollRoot = container.parentElement;
     const taskId = ++renderTaskIdRef.current;
@@ -235,27 +379,18 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         setStatus('canvas');
         container.innerHTML = '';
 
-        // Container may still have display:none before React paints; fall back to parent/window width
         const rawWidth =
-          container.clientWidth ||
-          container.parentElement?.clientWidth ||
-          window.innerWidth;
+          container.clientWidth || container.parentElement?.clientWidth || window.innerWidth;
         const availWidth = Math.max(280, Math.min(960, rawWidth - 16));
-        // Cap DPR at 1.5x to stay razor-sharp while cutting Android WebView bitmap RAM by ~44%
         const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
-        // Estimate page size from page 1 once so every placeholder has exact scroll height
         const firstPage = await pdfDoc.getPage(1);
         const firstUnscaled = firstPage.getViewport({ scale: 1 });
         const estRatio = firstUnscaled.height / Math.max(1, firstUnscaled.width);
         const estWidth = Math.floor(availWidth * zoom);
         const estHeight = Math.floor(estWidth * estRatio);
 
-        const pageNodes = new Map<
-          number,
-          { wrapper: HTMLDivElement; canvas: HTMLCanvasElement }
-        >();
-
+        const pageNodes = new Map<number, { wrapper: HTMLDivElement; canvas: HTMLCanvasElement }>();
         const frag = document.createDocumentFragment();
         for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
           const wrapper = document.createElement('div');
@@ -294,24 +429,20 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           }
           const node = pageNodes.get(pageNum);
           if (!node) return;
-
           renderingPages.add(pageNum);
           try {
             const page = await pdfDoc.getPage(pageNum);
             if (cancelled || taskId !== renderTaskIdRef.current) return;
-
             const unscaled = page.getViewport({ scale: 1 });
             const baseScale = availWidth / unscaled.width;
             const viewport = page.getViewport({ scale: baseScale * zoom });
             const w = Math.floor(viewport.width);
             const h = Math.floor(viewport.height);
-
             node.wrapper.style.width = `${w}px`;
             node.canvas.width = Math.floor(w * dpr);
             node.canvas.height = Math.floor(h * dpr);
             node.canvas.style.width = `${w}px`;
             node.canvas.style.height = `${h}px`;
-
             const ctx = node.canvas.getContext('2d');
             if (ctx) {
               ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -319,7 +450,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
             }
             renderedPages.add(pageNum);
           } catch {
-            // Keep placeholder intact if a single page cancels during rapid scroll
+            // Keep placeholder intact on cancel
           } finally {
             renderingPages.delete(pageNum);
           }
@@ -334,7 +465,6 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
           renderedPages.delete(pageNum);
         };
 
-        // Immediately paint first 2 pages so user sees crisp content instantaneously
         void renderPage(1);
         if (pdfDoc.numPages >= 2) void renderPage(2);
 
@@ -345,22 +475,15 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
               for (const entry of entries) {
                 const pageNum = Number((entry.target as HTMLElement).dataset.pageNum || '0');
                 if (!pageNum) continue;
-                if (entry.isIntersecting) {
-                  void renderPage(pageNum);
-                } else if (recycleOffscreen && pageNum > 2) {
-                  releasePage(pageNum);
-                }
+                if (entry.isIntersecting) void renderPage(pageNum);
+                else if (recycleOffscreen && pageNum > 2) releasePage(pageNum);
               }
             },
             { root: scrollRoot, rootMargin: '800px 0px' }
           );
-          for (const { wrapper } of pageNodes.values()) {
-            observer.observe(wrapper);
-          }
+          for (const { wrapper } of pageNodes.values()) observer.observe(wrapper);
         } else {
-          for (let i = 1; i <= Math.min(pdfDoc.numPages, 12); i++) {
-            void renderPage(i);
-          }
+          for (let i = 1; i <= Math.min(pdfDoc.numPages, 12); i++) void renderPage(i);
         }
       } catch (err) {
         if (cancelled || taskId !== renderTaskIdRef.current) return;
@@ -373,13 +496,34 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       cancelled = true;
       if (observer) observer.disconnect();
     };
-  }, [pdfBytes, zoom]);
+  }, [useNativeEngine, pdfBytes, zoom]);
 
-  const handleDownload = (e: React.MouseEvent) => {
-    if (!isLocal && isNativeAndroidApp()) {
-      e.preventDefault();
-      void openExternalUrl(doc.url);
+  const handleNativeSaveCopy = () => {
+    if (!useNativeEngine) return;
+    if (hasOfflinePdf(doc.url)) {
+      const ok = exportNativeSavedCopy({
+        url: doc.url,
+        title: doc.title,
+        board: doc.board,
+        paperCode: doc.paperCode,
+      });
+      showToast(
+        ok
+          ? 'Saved to Downloads/RajPaper & inside app!'
+          : 'Already saved offline inside RajPaper app!'
+      );
+      return;
     }
+    startNativePdfDownload({
+      url: doc.url,
+      title: doc.title,
+      board: doc.board,
+      docKind: doc.docKind,
+      paperCode: doc.paperCode,
+      year: parsedYear,
+      savePublicCopy: true,
+    });
+    showToast('Downloading inside RajPaper…');
   };
 
   const handleCopyLink = async () => {
@@ -392,13 +536,22 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
     }
   };
 
-  const sourceHost = (() => {
-    try {
-      return new URL(doc.url).hostname;
-    } catch {
-      return doc.board === 'RPSC' ? 'rpsc.rajasthan.gov.in' : 'rssb.rajasthan.gov.in';
+  const nativeDisplayWidth = Math.max(280, Math.min(920, viewportWidth - 20)) * zoom;
+  const nativeRenderPx = Math.min(1800, Math.max(720, Math.round(nativeDisplayWidth * Math.min(window.devicePixelRatio || 1, 1.8))));
+
+  const nativePages = useMemo(() => {
+    if (!nativeInfo?.ok || !nativeInfo.pageCount) return [];
+    const list: Array<{ index: number; ratio: number }> = [];
+    for (let i = 0; i < nativeInfo.pageCount; i++) {
+      list.push({
+        index: i,
+        ratio: nativeInfo.ratios?.[i] || nativeInfo.defaultRatio || 1.414,
+      });
     }
-  })();
+    return list;
+  }, [nativeInfo]);
+
+  const isZoomable = status === 'canvas' || status === 'native';
 
   return (
     <div
@@ -410,9 +563,17 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
       {/* Top Toolbar */}
       <div className="flex items-center justify-between gap-2 border-b border-[#E3DDD3] bg-white px-3 py-2.5 sm:rounded-t-lg sm:px-4">
         <div className="min-w-0 flex-1">
-          <h2 id="viewer-heading" className="truncate text-sm font-semibold text-[#181C24]">
-            {doc.title}
-          </h2>
+          <div className="flex items-center gap-1.5">
+            <h2 id="viewer-heading" className="truncate text-sm font-semibold text-[#181C24]">
+              {doc.title}
+            </h2>
+            {savedOffline && (
+              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[#1C5A3C]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[#1C5A3C]">
+                <CheckCircle2 className="h-2.5 w-2.5" />
+                Saved
+              </span>
+            )}
+          </div>
           <p className="truncate text-[11px] text-[#6E7684]">
             {doc.board} · {kindLabel}
             {doc.paperCode ? ` · CODE ${doc.paperCode}` : ''}
@@ -421,7 +582,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          {status === 'canvas' && (
+          {isZoomable && (
             <>
               <button
                 type="button"
@@ -433,7 +594,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
               </button>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(2.5, Number((z + 0.25).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.min(2.25, Number((z + 0.25).toFixed(2))))}
                 aria-label="Zoom in"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#E3DDD3] text-[#181C24] hover:bg-[#F2EFE9]"
               >
@@ -442,24 +603,40 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
             </>
           )}
 
-          {status !== 'direct' && (
-            <a
-              href={downloadUrl}
-              onClick={handleDownload}
-              target={isLocal ? undefined : '_blank'}
-              rel={isLocal ? undefined : 'noopener noreferrer'}
-              download={isLocal ? true : undefined}
-              aria-label="Download PDF"
-              className="inline-flex h-8 items-center gap-1 rounded-md bg-[#1B365D] px-2.5 text-[11.5px] font-medium text-white hover:bg-[#142947] whitespace-nowrap"
+          {useNativeEngine ? (
+            <button
+              type="button"
+              onClick={handleNativeSaveCopy}
+              aria-label="Save PDF to Downloads"
+              className="rp-press inline-flex h-8 items-center gap-1 rounded-md bg-[#051A4B] px-2.5 text-[11.5px] font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap"
             >
               <Download className="h-3.5 w-3.5" />
-              <span className={status === 'canvas' ? 'hidden sm:inline' : ''}>Download</span>
-            </a>
+              <span className={isZoomable ? 'hidden sm:inline' : ''}>Save</span>
+            </button>
+          ) : (
+            status !== 'direct' && (
+              <a
+                href={downloadUrl}
+                target={isLocal ? undefined : '_blank'}
+                rel={isLocal ? undefined : 'noopener noreferrer'}
+                download={isLocal ? true : undefined}
+                aria-label="Download PDF"
+                className="inline-flex h-8 items-center gap-1 rounded-md bg-[#051A4B] px-2.5 text-[11.5px] font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span className={isZoomable ? 'hidden sm:inline' : ''}>Download</span>
+              </a>
+            )
           )}
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              if (useNativeEngine && status === 'loading') {
+                cancelNativePdfDownload(doc.url);
+              }
+              onClose();
+            }}
             aria-label="Close PDF viewer"
             className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#E3DDD3] text-[#181C24] hover:bg-[#F2EFE9]"
           >
@@ -468,43 +645,112 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         </div>
       </div>
 
+      {/* Inline Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="bg-[#1C5A3C] px-4 py-2 text-center text-xs font-medium text-white"
+        >
+          {toast}
+        </div>
+      )}
+
       {/* Viewer Body */}
-      <div className="relative flex-1 overflow-auto bg-[#3B3F46] sm:rounded-b-lg">
+      <div className="relative flex-1 overflow-auto bg-[#2D3138] sm:rounded-b-lg">
         {status === 'loading' && (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
-            <Loader2 className="h-8 w-8 animate-spin text-[#F9F7F3]" />
-            <div className="space-y-1">
-              <p className="text-sm font-medium">Loading official PDF…</p>
-              <p className="text-xs text-[#C9C0B2]">
-                Fetching directly from {sourceHost}
+            <Loader2 className="h-9 w-9 animate-spin text-[#D8B256]" />
+            <div className="w-full max-w-xs space-y-2">
+              <p className="text-sm font-semibold">
+                {useNativeEngine ? 'Downloading inside RajPaper…' : 'Loading official PDF…'}
               </p>
+              <p className="text-xs text-[#C9C0B2]">
+                {useNativeEngine
+                  ? dlLoaded > 0
+                    ? `${formatFileSize(dlLoaded)}${dlTotal > 0 ? ` / ${formatFileSize(dlTotal)}` : ''} · ${sourceHost}`
+                    : `Connecting to ${sourceHost}`
+                  : `Fetching directly from ${sourceHost}`}
+              </p>
+              {useNativeEngine && (
+                <div className="h-2 w-full overflow-hidden rounded-full bg-white/15">
+                  <div
+                    className={`h-full rounded-full bg-[#D8B256] transition-[width] duration-150 ${
+                      dlPercent < 0 ? 'w-1/2 animate-pulse' : ''
+                    }`}
+                    style={dlPercent >= 0 ? { width: `${Math.max(4, Math.min(100, dlPercent))}%` } : undefined}
+                  />
+                </div>
+              )}
+              {useNativeEngine && dlPercent >= 0 && (
+                <p className="font-mono text-[11px] font-semibold text-[#D8B256] tabular-nums">
+                  {dlPercent}%
+                </p>
+              )}
+              {useNativeEngine && (
+                <p className="text-[11px] text-[#9BA3B2]">
+                  Ek baar save hone ke baad ye PDF offline 0 second me khulegi.
+                </p>
+              )}
             </div>
-            {!isLocal && (
-              <a
-                href={doc.url}
-                onClick={handleDownload}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rp-press mt-1 inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
+            {useNativeEngine && (
+              <button
+                type="button"
+                onClick={() => {
+                  cancelNativePdfDownload(doc.url);
+                  onClose();
+                }}
+                className="rp-press mt-1 inline-flex h-9 items-center rounded-lg border border-white/25 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>Open Directly</span>
-              </a>
+                Cancel
+              </button>
             )}
           </div>
         )}
 
-        {/* Canvas pages container (always mounted when bytes ready) */}
+        {/* Native Android PdfRenderer Page Stack (100% in-app, 0ms offline, lazy loading) */}
+        {status === 'native' && nativePages.length > 0 && (
+          <div className="min-h-full overflow-x-auto px-2 py-3 pb-[calc(env(safe-area-inset-bottom)+1.5rem)]">
+            {nativePages.map((pg) => {
+              const estH = Math.round(nativeDisplayWidth * pg.ratio);
+              return (
+                <div
+                  key={`${pg.index}-${nativeRenderPx}`}
+                  className="mx-auto mb-3 overflow-hidden rounded-md bg-white shadow-lg"
+                  style={{ width: `${Math.round(nativeDisplayWidth)}px` }}
+                >
+                  <img
+                    src={getNativePdfPageUrl(doc.url, pg.index, nativeRenderPx)}
+                    alt={`${doc.title} page ${pg.index + 1}`}
+                    loading={pg.index < 2 ? 'eager' : 'lazy'}
+                    decoding="async"
+                    style={{
+                      width: `${Math.round(nativeDisplayWidth)}px`,
+                      minHeight: `${Math.max(180, estH)}px`,
+                      maxWidth: 'none',
+                      display: 'block',
+                      backgroundColor: '#FFFFFF',
+                    }}
+                  />
+                  <div className="bg-[#F2EFE9] px-2 py-1 text-center font-mono text-[10px] text-[#555E6B] tabular-nums">
+                    Page {pg.index + 1} / {nativePages.length}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* pdfjs-dist Canvas pages container (Path B: local uploads / web) */}
         <div
           ref={pagesContainerRef}
           className={`min-h-full overflow-x-auto px-2 py-3 ${status === 'canvas' ? 'block' : 'hidden'}`}
         />
 
-        {/* Clean Web Browser Direct-Open Card (replaces broken Google Docs "No preview available" frame) */}
+        {/* Clean Web Browser Direct-Open Card (only for web browsers, never shown inside APK) */}
         {status === 'direct' && (
           <div className="flex h-full items-center justify-center bg-[#F5F2EC] p-5 sm:p-8">
             <div className="w-full max-w-md rounded-xl border border-[#E3DDD3] bg-white p-6 text-center shadow-sm">
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#1B365D]/10 text-[#1B365D]">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#051A4B]/10 text-[#051A4B]">
                 <FileText className="h-6 w-6" />
               </div>
               <h3 className="mt-4 font-display text-xl font-medium text-[#181C24]">
@@ -516,9 +762,9 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
                 <span className="font-mono text-[11px] text-[#6E7684]">{sourceHost}</span>
               </p>
               <p className="mt-3 rounded-lg bg-[#F9F7F3] px-3 py-2.5 text-xs leading-relaxed text-[#555E6B]">
-                <span className="font-medium text-[#181C24]">{sourceHost}</span> external iframe
-                preview block karta hai. Niche button se real official PDF seedha open ya download
-                karein.
+                Web browser me <span className="font-medium text-[#181C24]">{sourceHost}</span>{' '}
+                iframe block karta hai. <strong>RajPaper APK</strong> me har PDF download aur open
+                seedha app ke andar offline hota hai.
               </p>
 
               <div className="mt-5 flex flex-col gap-2.5 sm:flex-row sm:justify-center">
@@ -526,7 +772,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
                   href={doc.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-[#1B365D] px-5 text-sm font-medium text-white hover:bg-[#142947]"
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-lg bg-[#051A4B] px-5 text-sm font-medium text-white hover:bg-[#0B2A70]"
                 >
                   <ExternalLink className="h-4 w-4" />
                   <span>Open Official PDF</span>
@@ -536,7 +782,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
                   target="_blank"
                   rel="noopener noreferrer"
                   download
-                  className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-[#C9C0B2] bg-white px-4 text-sm font-medium text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D]"
+                  className="inline-flex h-11 items-center justify-center gap-2 rounded-lg border border-[#C9C0B2] bg-white px-4 text-sm font-medium text-[#181C24] hover:border-[#051A4B] hover:text-[#051A4B]"
                 >
                   <Download className="h-4 w-4" />
                   <span>Download</span>
@@ -547,7 +793,7 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
                 <button
                   type="button"
                   onClick={() => void handleCopyLink()}
-                  className="inline-flex items-center gap-1.5 font-medium text-[#555E6B] hover:text-[#1B365D]"
+                  className="inline-flex items-center gap-1.5 font-medium text-[#555E6B] hover:text-[#051A4B]"
                 >
                   {copied ? (
                     <>
@@ -564,15 +810,12 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
                 <button
                   type="button"
                   onClick={() => setAttempt((a) => a + 1)}
-                  className="inline-flex items-center gap-1.5 font-medium text-[#555E6B] hover:text-[#1B365D]"
+                  className="inline-flex items-center gap-1.5 font-medium text-[#555E6B] hover:text-[#051A4B]"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>Retry Preview</span>
                 </button>
               </div>
-              <p className="mt-3 text-[11px] text-[#6E7684]">
-                RajPaper Android APK me official PDFs seedha app ke andar page-by-page khulengi.
-              </p>
             </div>
           </div>
         )}
@@ -580,26 +823,26 @@ export function PdfViewerModal({ doc, onClose }: PdfViewerModalProps) {
         {status === 'error' && (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
             <div className="max-w-sm space-y-1.5">
-              <p className="text-sm font-semibold">PDF preview load nahi ho paya</p>
+              <p className="text-sm font-semibold">PDF load nahi ho paya</p>
               <p className="text-xs text-[#D6CEC2]">
-                {errorMsg || 'Official website abhi slow ya unreachable hai.'}
+                {errorMsg || 'Official website abhi slow ya unreachable hai. Retry dabayein.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
                 type="button"
                 onClick={() => setAttempt((a) => a + 1)}
-                className="inline-flex h-9 items-center rounded-md border border-white/30 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
+                className="rp-press inline-flex h-10 items-center gap-1.5 rounded-lg bg-[#D8B256] px-5 text-xs font-semibold text-[#051A4B] hover:brightness-95"
               >
-                Retry
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry Inside App</span>
               </button>
               <button
                 type="button"
-                onClick={() => void openExternalUrl(doc.url)}
-                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-[#9A4B26] px-4 text-xs font-medium text-white hover:bg-[#7D3C1D]"
+                onClick={onClose}
+                className="rp-press inline-flex h-10 items-center rounded-lg border border-white/25 bg-white/10 px-4 text-xs font-medium text-white hover:bg-white/20"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>Open / Download PDF</span>
+                Close
               </button>
             </div>
           </div>

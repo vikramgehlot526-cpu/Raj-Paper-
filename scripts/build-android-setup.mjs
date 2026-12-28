@@ -275,7 +275,8 @@ if (fs.existsSync(splashLogo) && hasConvert) {
   console.log('Copied bundled splash.png to Android splash drawables.');
 }
 
-// 6. Enhance MainActivity.java so PDF download links & external links open cleanly on Android
+// 6. Generate MainActivity.java with native in-app PDF streaming downloader, offline vault & Android PdfRenderer
+//    So every official PDF downloads, saves, and opens 100% INSIDE RajPaper.apk with zero hangs & zero external browser jumps.
 const javaRoot = path.join(rootDir, 'android', 'app', 'src', 'main', 'java');
 function findMainActivity(dir) {
   if (!fs.existsSync(dir)) return null;
@@ -295,50 +296,819 @@ const mainActPath = findMainActivity(javaRoot);
 if (mainActPath) {
   const pkgMatch = fs.readFileSync(mainActPath, 'utf8').match(/^package\s+([^;]+);/m);
   const pkgName = pkgMatch ? pkgMatch[1] : 'in.rajpaper.archive';
-  fs.writeFileSync(
-    mainActPath,
-    `package ${pkgName};
 
-import android.content.Intent;
+  // Ensure optional legacy storage permission for saving Downloads copy on Android 6-9 (API <= 28)
+  if (fs.existsSync(manifestPath)) {
+    let mXml = fs.readFileSync(manifestPath, 'utf8');
+    if (!mXml.includes('WRITE_EXTERNAL_STORAGE')) {
+      mXml = mXml.replace(
+        /<application\b/,
+        '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n\n    <application'
+      );
+      fs.writeFileSync(manifestPath, mXml, 'utf8');
+    }
+  }
+
+  const mainActivitySource = `package __PKG_NAME__;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.provider.MediaStore;
+import android.util.LruCache;
 import android.view.View;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+    private RajPaperPdfEngine pdfEngine;
+    private WebView appWebView;
+    private OnBackPressedCallback backCallback;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        WebView webView = getBridge().getWebView();
-        if (webView != null) {
-            webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-            webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-            WebSettings settings = webView.getSettings();
+        appWebView = getBridge().getWebView();
+        pdfEngine = new RajPaperPdfEngine(getApplicationContext(), appWebView);
+
+        if (appWebView != null) {
+            appWebView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            appWebView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            WebSettings settings = appWebView.getSettings();
             settings.setDomStorageEnabled(true);
             settings.setJavaScriptEnabled(true);
             settings.setCacheMode(WebSettings.LOAD_DEFAULT);
             settings.setBuiltInZoomControls(true);
             settings.setDisplayZoomControls(false);
 
-            webView.setDownloadListener(new DownloadListener() {
+            appWebView.addJavascriptInterface(pdfEngine, "RajPaperNative");
+
+            appWebView.setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    if (request != null && request.getUrl() != null) {
+                        Uri uri = request.getUrl();
+                        String host = uri.getHost();
+                        String path = uri.getPath();
+                        if ("localhost".equalsIgnoreCase(host) && path != null && path.startsWith("/__rp_pdf/")) {
+                            return pdfEngine.intercept(uri);
+                        }
+                    }
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
+
+            // Keep every PDF download INSIDE RajPaper.apk instead of opening Chrome/Brave
+            appWebView.setDownloadListener(new DownloadListener() {
                 @Override
                 public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
-                    try {
-                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                        startActivity(intent);
-                    } catch (Exception ignored) {
-                        // Ignore malformed external URL
-                    }
+                    if (url == null) return;
+                    final String safeJsUrl = JSONObject.quote(url);
+                    appWebView.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            appWebView.evaluateJavascript(
+                                "if(window.__rpTriggerInAppPdf){window.__rpTriggerInAppPdf(" + safeJsUrl + ");}",
+                                null
+                            );
+                        }
+                    });
                 }
             });
         }
+
+        // Handle Android hardware / gesture back button to close in-app PDF viewer or drawers first
+        backCallback = new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (appWebView == null) {
+                    setEnabled(false);
+                    getOnBackPressedDispatcher().onBackPressed();
+                    setEnabled(true);
+                    return;
+                }
+                appWebView.evaluateJavascript(
+                    "(function(){return window.__rpHandleBack ? !!window.__rpHandleBack() : false;})()",
+                    value -> {
+                        if (!"true".equals(value)) {
+                            setEnabled(false);
+                            getOnBackPressedDispatcher().onBackPressed();
+                            setEnabled(true);
+                        }
+                    }
+                );
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, backCallback);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (pdfEngine != null) {
+            pdfEngine.close();
+        }
+        super.onDestroy();
+    }
+
+    static class RajPaperPdfEngine {
+        private static final String MOBILE_UA =
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+        private static final Set<String> ALLOWED_HOSTS = new HashSet<>();
+        static {
+            ALLOWED_HOSTS.add("rpsc.rajasthan.gov.in");
+            ALLOWED_HOSTS.add("rssb.rajasthan.gov.in");
+            ALLOWED_HOSTS.add("rsmssb.rajasthan.gov.in");
+            ALLOWED_HOSTS.add("www.educationindialive.com");
+        }
+
+        private final Context context;
+        private final WebView webView;
+        private final File storeDir;
+        private final File indexFile;
+        private final ExecutorService executor = Executors.newFixedThreadPool(2);
+        private final ConcurrentHashMap<String, AtomicBoolean> activeDownloads = new ConcurrentHashMap<>();
+        private final Object indexLock = new Object();
+        private final Object pdfLock = new Object();
+        private final LruCache<String, byte[]> pageCache;
+
+        private String currentHash = null;
+        private ParcelFileDescriptor currentFd = null;
+        private PdfRenderer currentRenderer = null;
+
+        RajPaperPdfEngine(Context context, WebView webView) {
+            this.context = context;
+            this.webView = webView;
+            this.storeDir = new File(context.getFilesDir(), "rajpaper_pdfs");
+            if (!this.storeDir.exists()) {
+                this.storeDir.mkdirs();
+            }
+            this.indexFile = new File(this.storeDir, "index.json");
+            // 12 MB LRU rendered-page cache so scrolling back & forth is 0ms instant
+            this.pageCache = new LruCache<String, byte[]>(12 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, byte[] value) {
+                    return value == null ? 0 : value.length;
+                }
+            };
+        }
+
+        private boolean isAllowedUrl(String rawUrl) {
+            try {
+                URL u = new URL(rawUrl);
+                String proto = u.getProtocol().toLowerCase();
+                String host = u.getHost().toLowerCase();
+                return ("https".equals(proto) || "http".equals(proto)) && ALLOWED_HOSTS.contains(host);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        private String normalizeUrl(String rawUrl) {
+            try {
+                URL u = new URL(rawUrl.trim());
+                return u.toURI().toASCIIString();
+            } catch (Exception e) {
+                return rawUrl == null ? "" : rawUrl.trim();
+            }
+        }
+
+        private String sha256(String value) {
+            try {
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                byte[] hash = md.digest(value.getBytes(StandardCharsets.UTF_8));
+                StringBuilder sb = new StringBuilder(hash.length * 2);
+                for (byte b : hash) {
+                    sb.append(String.format("%02x", b));
+                }
+                return sb.toString().substring(0, 32);
+            } catch (Exception e) {
+                return String.valueOf(Math.abs(value.hashCode()));
+            }
+        }
+
+        private File pdfFileForUrl(String url) {
+            return new File(storeDir, sha256(normalizeUrl(url)) + ".pdf");
+        }
+
+        private JSONObject readIndexLocked() {
+            if (!indexFile.exists()) return new JSONObject();
+            try (FileInputStream fis = new FileInputStream(indexFile)) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = fis.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                String raw = bos.toString("UTF-8");
+                if (raw.trim().isEmpty()) return new JSONObject();
+                return new JSONObject(raw);
+            } catch (Exception e) {
+                return new JSONObject();
+            }
+        }
+
+        private void writeIndexLocked(JSONObject obj) {
+            File tmp = new File(storeDir, "index.json.tmp");
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                fos.getFD().sync();
+            } catch (Exception ignored) {
+                return;
+            }
+            if (indexFile.exists()) indexFile.delete();
+            tmp.renameTo(indexFile);
+        }
+
+        private void saveMeta(String url, String hash, String title, String board, String docKind, String paperCode, int year, long sizeBytes, int pageCount) {
+            synchronized (indexLock) {
+                JSONObject idx = readIndexLocked();
+                try {
+                    JSONObject item = new JSONObject();
+                    item.put("url", url);
+                    item.put("hash", hash);
+                    item.put("title", title == null ? "Official PDF" : title);
+                    item.put("board", board == null ? "RPSC" : board);
+                    item.put("docKind", docKind == null ? "qp" : docKind);
+                    item.put("paperCode", paperCode == null ? "" : paperCode);
+                    item.put("year", year);
+                    item.put("sizeBytes", sizeBytes);
+                    item.put("pageCount", pageCount);
+                    item.put("savedAt", System.currentTimeMillis());
+                    idx.put(hash, item);
+                    writeIndexLocked(idx);
+                } catch (Exception ignored) {}
+            }
+        }
+
+        private void emitProgress(final String url, final String status, final int percent, final long loaded, final long total, final String error) {
+            if (webView == null) return;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("url", url);
+                payload.put("status", status);
+                payload.put("percent", percent);
+                payload.put("loaded", loaded);
+                payload.put("total", total);
+                if (error != null) payload.put("error", error);
+                final String js = "if(window.__rpDownloadEvent){window.__rpDownloadEvent(" + payload.toString() + ");}";
+                webView.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        webView.evaluateJavascript(js, null);
+                    }
+                });
+            } catch (Exception ignored) {}
+        }
+
+        private void ensureRendererLocked(String hash, File file) throws Exception {
+            if (hash.equals(currentHash) && currentRenderer != null) return;
+            closeRendererLocked();
+            currentFd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+            currentRenderer = new PdfRenderer(currentFd);
+            currentHash = hash;
+        }
+
+        private void closeRendererLocked() {
+            if (currentRenderer != null) {
+                try { currentRenderer.close(); } catch (Exception ignored) {}
+                currentRenderer = null;
+            }
+            if (currentFd != null) {
+                try { currentFd.close(); } catch (Exception ignored) {}
+                currentFd = null;
+            }
+            currentHash = null;
+        }
+
+        private int inspectPageCount(File file, String hash) {
+            synchronized (pdfLock) {
+                try {
+                    ensureRendererLocked(hash, file);
+                    return currentRenderer != null ? currentRenderer.getPageCount() : 0;
+                } catch (Exception e) {
+                    return 0;
+                }
+            }
+        }
+
+        private boolean containsPdfHeader(byte[] data, int len) {
+            int limit = Math.min(len - 4, 1024);
+            for (int i = 0; i <= limit; i++) {
+                if (data[i] == '%' && data[i + 1] == 'P' && data[i + 2] == 'D' && data[i + 3] == 'F' && data[i + 4] == '-') {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private String sanitizeFileName(String title, String board, String paperCode) {
+            String base = ((board == null ? "RajPaper" : board) + "_" + (title == null ? "Paper" : title) + (paperCode != null && !paperCode.isEmpty() ? "_" + paperCode : ""))
+                .replaceAll("[^a-zA-Z0-9._-]+", "_")
+                .replaceAll("_+", "_")
+                .replaceAll("^_|_$", "");
+            if (base.length() > 72) base = base.substring(0, 72);
+            if (base.isEmpty()) base = "RajPaper_PDF";
+            return base + ".pdf";
+        }
+
+        private boolean exportToPublicDownloads(File srcFile, String fileName) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = context.getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RajPaper");
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (itemUri == null) return false;
+                    try (InputStream in = new FileInputStream(srcFile);
+                         OutputStream out = resolver.openOutputStream(itemUri)) {
+                        if (out == null) return false;
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(itemUri, values, null, null);
+                    return true;
+                } else {
+                    File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "RajPaper");
+                    if (!dl.exists()) dl.mkdirs();
+                    File dest = new File(dl, fileName);
+                    try (InputStream in = new FileInputStream(srcFile);
+                         OutputStream out = new FileOutputStream(dest)) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    }
+                    return true;
+                }
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public boolean hasOffline(String url) {
+            if (url == null || url.isEmpty()) return false;
+            File f = pdfFileForUrl(url);
+            return f.exists() && f.length() > 100;
+        }
+
+        @JavascriptInterface
+        public String getOfflineListJson() {
+            JSONArray out = new JSONArray();
+            synchronized (indexLock) {
+                JSONObject idx = readIndexLocked();
+                Iterator<String> keys = idx.keys();
+                boolean dirty = false;
+                Set<String> missing = new HashSet<>();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    JSONObject item = idx.optJSONObject(k);
+                    if (item == null) continue;
+                    File f = new File(storeDir, k + ".pdf");
+                    if (!f.exists() || f.length() < 100) {
+                        missing.add(k);
+                        dirty = true;
+                        continue;
+                    }
+                    try {
+                        item.put("sizeBytes", f.length());
+                        out.put(item);
+                    } catch (Exception ignored) {}
+                }
+                if (dirty) {
+                    for (String m : missing) idx.remove(m);
+                    writeIndexLocked(idx);
+                }
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String getPdfInfo(String url) {
+            JSONObject res = new JSONObject();
+            try {
+                String norm = normalizeUrl(url);
+                String hash = sha256(norm);
+                File f = new File(storeDir, hash + ".pdf");
+                if (!f.exists() || f.length() < 100) {
+                    res.put("ok", false);
+                    res.put("error", "Not downloaded yet");
+                    return res.toString();
+                }
+                synchronized (pdfLock) {
+                    ensureRendererLocked(hash, f);
+                    int count = currentRenderer.getPageCount();
+                    JSONArray ratios = new JSONArray();
+                    double defaultRatio = 1.414;
+                    for (int i = 0; i < Math.min(count, 200); i++) {
+                        if (i == 0 || count <= 40) {
+                            PdfRenderer.Page page = currentRenderer.openPage(i);
+                            try {
+                                double r = (double) page.getHeight() / Math.max(1.0, (double) page.getWidth());
+                                if (i == 0) defaultRatio = r;
+                                ratios.put(Math.round(r * 1000.0) / 1000.0);
+                            } finally {
+                                page.close();
+                            }
+                        } else {
+                            ratios.put(Math.round(defaultRatio * 1000.0) / 1000.0);
+                        }
+                    }
+                    res.put("ok", true);
+                    res.put("pageCount", count);
+                    res.put("sizeBytes", f.length());
+                    res.put("defaultRatio", Math.round(defaultRatio * 1000.0) / 1000.0);
+                    res.put("ratios", ratios);
+                }
+            } catch (Exception e) {
+                try {
+                    res.put("ok", false);
+                    res.put("error", e.getMessage() != null ? e.getMessage() : "Corrupted PDF");
+                } catch (Exception ignored) {}
+            }
+            return res.toString();
+        }
+
+        @JavascriptInterface
+        public boolean exportSavedCopy(String url, String title, String board, String paperCode) {
+            File f = pdfFileForUrl(url);
+            if (!f.exists() || f.length() < 100) return false;
+            return exportToPublicDownloads(f, sanitizeFileName(title, board, paperCode));
+        }
+
+        @JavascriptInterface
+        public boolean deleteOffline(String url) {
+            if (url == null) return false;
+            String hash = sha256(normalizeUrl(url));
+            synchronized (pdfLock) {
+                if (hash.equals(currentHash)) {
+                    closeRendererLocked();
+                }
+            }
+            // Clear cached page images for this hash
+            Map<String, byte[]> snapshot = pageCache.snapshot();
+            for (String k : snapshot.keySet()) {
+                if (k.startsWith(hash + "_")) pageCache.remove(k);
+            }
+            File f = new File(storeDir, hash + ".pdf");
+            boolean deleted = !f.exists() || f.delete();
+            synchronized (indexLock) {
+                JSONObject idx = readIndexLocked();
+                idx.remove(hash);
+                writeIndexLocked(idx);
+            }
+            return deleted;
+        }
+
+        @JavascriptInterface
+        public void cancelDownload(String url) {
+            String hash = sha256(normalizeUrl(url));
+            AtomicBoolean flag = activeDownloads.get(hash);
+            if (flag != null) flag.set(true);
+        }
+
+        @JavascriptInterface
+        public String downloadPdf(
+            final String rawUrl,
+            final String title,
+            final String board,
+            final String docKind,
+            final String paperCode,
+            final int year,
+            final boolean savePublicCopy
+        ) {
+            final String normUrl = normalizeUrl(rawUrl);
+            if (!isAllowedUrl(normUrl)) {
+                emitProgress(rawUrl, "error", 0, 0, 0, "Blocked untrusted PDF URL");
+                return "blocked";
+            }
+            final String hash = sha256(normUrl);
+            final File destFile = new File(storeDir, hash + ".pdf");
+
+            // Already saved offline inside APK -> instant completion!
+            if (destFile.exists() && destFile.length() > 100) {
+                if (savePublicCopy) {
+                    executor.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            boolean copied = exportToPublicDownloads(destFile, sanitizeFileName(title, board, paperCode));
+                            emitProgress(rawUrl, copied ? "exported" : "done", 100, destFile.length(), destFile.length(), null);
+                        }
+                    });
+                } else {
+                    emitProgress(rawUrl, "done", 100, destFile.length(), destFile.length(), null);
+                }
+                return "cached";
+            }
+
+            AtomicBoolean existing = activeDownloads.get(hash);
+            if (existing != null) {
+                return "running";
+            }
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeDownloads.put(hash, cancelled);
+            emitProgress(rawUrl, "start", 2, 0, 0, null);
+
+            executor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    File tmpFile = new File(storeDir, hash + ".pdf.tmp");
+                    HttpURLConnection conn = null;
+                    try {
+                        String currentUrl = normUrl;
+                        int status = 0;
+                        for (int hop = 0; hop < 6; hop++) {
+                            if (cancelled.get()) throw new Exception("Cancelled");
+                            if (!isAllowedUrl(currentUrl)) {
+                                throw new Exception("Redirected to untrusted host");
+                            }
+                            URL u = new URL(currentUrl);
+                            conn = (HttpURLConnection) u.openConnection();
+                            conn.setInstanceFollowRedirects(false);
+                            conn.setConnectTimeout(15000);
+                            conn.setReadTimeout(30000);
+                            conn.setRequestProperty("User-Agent", MOBILE_UA);
+                            conn.setRequestProperty("Accept", "application/pdf,application/octet-stream,*/*");
+                            conn.setRequestProperty("Accept-Encoding", "identity");
+                            conn.setRequestProperty("Connection", "close");
+                            status = conn.getResponseCode();
+                            if (status == HttpURLConnection.HTTP_MOVED_PERM ||
+                                status == HttpURLConnection.HTTP_MOVED_TEMP ||
+                                status == HttpURLConnection.HTTP_SEE_OTHER ||
+                                status == 307 || status == 308) {
+                                String loc = conn.getHeaderField("Location");
+                                conn.disconnect();
+                                if (loc == null || loc.isEmpty()) throw new Exception("Invalid redirect");
+                                currentUrl = new URL(u, loc).toURI().toASCIIString();
+                                continue;
+                            }
+                            break;
+                        }
+                        if (conn == null || status < 200 || status >= 300) {
+                            throw new Exception("Official server returned HTTP " + status);
+                        }
+
+                        long totalBytes = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                            ? conn.getContentLengthLong()
+                            : conn.getContentLength();
+                        String enc = conn.getContentEncoding();
+                        InputStream rawIn = new BufferedInputStream(conn.getInputStream(), 16384);
+                        InputStream in = rawIn;
+                        if (enc != null && enc.toLowerCase().contains("gzip")) {
+                            in = new GZIPInputStream(rawIn);
+                        } else if (enc != null && enc.toLowerCase().contains("deflate")) {
+                            in = new InflaterInputStream(rawIn);
+                        }
+
+                        long downloaded = 0;
+                        boolean headerChecked = false;
+                        long lastEmit = 0;
+                        byte[] buf = new byte[16384];
+                        try (FileOutputStream out = new FileOutputStream(tmpFile)) {
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                if (cancelled.get()) {
+                                    throw new Exception("Cancelled");
+                                }
+                                if (!headerChecked) {
+                                    if (n < 5) {
+                                        // Accumulate tiny chunk before checking
+                                        ByteArrayOutputStream head = new ByteArrayOutputStream();
+                                        head.write(buf, 0, n);
+                                        int more;
+                                        while (head.size() < 64 && (more = in.read(buf)) != -1) {
+                                            head.write(buf, 0, more);
+                                        }
+                                        byte[] hb = head.toByteArray();
+                                        if (!containsPdfHeader(hb, hb.length)) {
+                                            throw new Exception("Official server did not return a valid PDF");
+                                        }
+                                        headerChecked = true;
+                                        out.write(hb);
+                                        downloaded += hb.length;
+                                        continue;
+                                    }
+                                    if (!containsPdfHeader(buf, n)) {
+                                        throw new Exception("Official server did not return a valid PDF");
+                                    }
+                                    headerChecked = true;
+                                }
+                                out.write(buf, 0, n);
+                                downloaded += n;
+
+                                long now = System.currentTimeMillis();
+                                if (now - lastEmit > 160) {
+                                    lastEmit = now;
+                                    int pct = totalBytes > 0
+                                        ? (int) Math.min(98, Math.round((downloaded * 100.0) / totalBytes))
+                                        : -1;
+                                    emitProgress(rawUrl, "progress", pct, downloaded, Math.max(0, totalBytes), null);
+                                }
+                            }
+                            out.getFD().sync();
+                        } finally {
+                            try { in.close(); } catch (Exception ignored) {}
+                        }
+
+                        if (!headerChecked || downloaded < 100) {
+                            throw new Exception("Official server returned an empty PDF");
+                        }
+
+                        if (destFile.exists()) destFile.delete();
+                        if (!tmpFile.renameTo(destFile)) {
+                            throw new Exception("Could not save PDF inside app storage");
+                        }
+
+                        int pages = inspectPageCount(destFile, hash);
+                        saveMeta(rawUrl, hash, title, board, docKind, paperCode, year, destFile.length(), pages);
+
+                        boolean exported = false;
+                        if (savePublicCopy) {
+                            exported = exportToPublicDownloads(destFile, sanitizeFileName(title, board, paperCode));
+                        }
+                        emitProgress(rawUrl, exported ? "exported" : "done", 100, destFile.length(), destFile.length(), null);
+                    } catch (Exception e) {
+                        if (tmpFile.exists()) tmpFile.delete();
+                        String msg = e.getMessage() != null ? e.getMessage() : "Download failed";
+                        if ("Cancelled".equals(msg)) {
+                            emitProgress(rawUrl, "cancelled", 0, 0, 0, null);
+                        } else {
+                            emitProgress(rawUrl, "error", 0, 0, 0, msg);
+                        }
+                    } finally {
+                        if (conn != null) conn.disconnect();
+                        activeDownloads.remove(hash);
+                    }
+                }
+            });
+            return "started";
+        }
+
+        WebResourceResponse intercept(Uri uri) {
+            try {
+                String path = uri.getPath();
+                String rawUrl = uri.getQueryParameter("url");
+                if (rawUrl == null || rawUrl.isEmpty()) {
+                    return textResp(400, "Missing url");
+                }
+                String hash = sha256(normalizeUrl(rawUrl));
+                File f = new File(storeDir, hash + ".pdf");
+                if (!f.exists() || f.length() < 100) {
+                    return textResp(404, "PDF not downloaded");
+                }
+
+                if ("/__rp_pdf/file".equals(path)) {
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Cache-Control", "private, max-age=3600");
+                    return new WebResourceResponse(
+                        "application/pdf",
+                        null,
+                        200,
+                        "OK",
+                        headers,
+                        new FileInputStream(f)
+                    );
+                }
+
+                if ("/__rp_pdf/page".equals(path)) {
+                    int pageIdx = 0;
+                    int reqW = 900;
+                    try { pageIdx = Integer.parseInt(uri.getQueryParameter("page")); } catch (Exception ignored) {}
+                    try { reqW = Integer.parseInt(uri.getQueryParameter("w")); } catch (Exception ignored) {}
+                    reqW = Math.max(360, Math.min(2048, reqW));
+
+                    String cacheKey = hash + "_" + pageIdx + "_" + reqW;
+                    byte[] cached = pageCache.get(cacheKey);
+                    if (cached != null) {
+                        return imgResp(cached);
+                    }
+
+                    byte[] jpegBytes;
+                    synchronized (pdfLock) {
+                        ensureRendererLocked(hash, f);
+                        if (pageIdx < 0 || pageIdx >= currentRenderer.getPageCount()) {
+                            return textResp(404, "Page out of range");
+                        }
+                        PdfRenderer.Page page = currentRenderer.openPage(pageIdx);
+                        try {
+                            int pw = Math.max(1, page.getWidth());
+                            int ph = Math.max(1, page.getHeight());
+                            int targetW = reqW;
+                            int targetH = (int) Math.round(((double) targetW * ph) / pw);
+                            if (targetH > 3600) {
+                                targetH = 3600;
+                                targetW = Math.max(1, (int) Math.round(((double) targetH * pw) / ph));
+                            }
+                            Bitmap bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                            bitmap.eraseColor(Color.WHITE);
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                            ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, bos);
+                            bitmap.recycle();
+                            jpegBytes = bos.toByteArray();
+                        } finally {
+                            page.close();
+                        }
+                    }
+                    pageCache.put(cacheKey, jpegBytes);
+                    return imgResp(jpegBytes);
+                }
+                return textResp(404, "Unknown route");
+            } catch (Exception e) {
+                return textResp(500, e.getMessage() != null ? e.getMessage() : "PDF render error");
+            }
+        }
+
+        private WebResourceResponse imgResp(byte[] bytes) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "private, max-age=3600");
+            return new WebResourceResponse(
+                "image/jpeg",
+                null,
+                200,
+                "OK",
+                headers,
+                new ByteArrayInputStream(bytes)
+            );
+        }
+
+        private WebResourceResponse textResp(int code, String msg) {
+            return new WebResourceResponse(
+                "text/plain",
+                "UTF-8",
+                code,
+                code == 404 ? "Not Found" : "Error",
+                new HashMap<String, String>(),
+                new ByteArrayInputStream(msg.getBytes(StandardCharsets.UTF_8))
+            );
+        }
+
+        void close() {
+            synchronized (pdfLock) {
+                closeRendererLocked();
+            }
+            executor.shutdownNow();
+            pageCache.evictAll();
+        }
     }
 }
-`,
+`;
+
+  fs.writeFileSync(
+    mainActPath,
+    mainActivitySource.replaceAll('__PKG_NAME__', pkgName),
     'utf8'
   );
-  console.log(`Updated ${mainActPath} with Android PDF DownloadListener & zoom support.`);
+  console.log(`Updated ${mainActPath} with native RajPaperPdfEngine (streaming download + offline vault + Android PdfRenderer).`);
 }
