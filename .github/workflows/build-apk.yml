@@ -41,14 +41,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm install --no-audit --no-fund
-          npm install --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7 @capacitor/browser@7
+          npm install --legacy-peer-deps --no-audit --no-fund
+          npm install --legacy-peer-deps --no-save --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capacitor/local-notifications@7 @capacitor/browser@7
 
       - name: Build web bundle
         env:
           VITE_API_BASE: ${{ vars.APP_URL }}
         run: |
-          npx tsx scripts/export-snapshot.ts || true
+          if [ ! -f public/archive-snapshot.json ] && [ -f scripts/export-snapshot.ts ]; then
+            npx tsx scripts/export-snapshot.ts || true
+          fi
           npm run build
 
       - name: Add and sync Capacitor Android project
