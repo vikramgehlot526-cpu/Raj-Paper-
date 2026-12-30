@@ -34,7 +34,7 @@ import {
 } from './lib/pwa.ts';
 import {
   deleteOfflinePdf,
-  exportNativeSavedCopy,
+  exportNativeSavedCopyAsync,
   getOfflinePdfList,
   hasNativeLocalNotifications,
   hasNativePdfEngine,
@@ -341,18 +341,21 @@ export default function App() {
     [refreshSavedItems]
   );
 
-  const handleExportOfflineCopy = useCallback((item: NativeOfflinePdfItem) => {
-    const ok = exportNativeSavedCopy({
+  const handleExportOfflineCopy = useCallback(async (item: NativeOfflinePdfItem) => {
+    const res = await exportNativeSavedCopyAsync({
       url: item.url,
       title: item.title,
       board: item.board,
       paperCode: item.paperCode,
     });
     setNotice(
-      ok
-        ? 'Copy saved to Phone Downloads/RajPaper!'
-        : 'Already saved offline inside RajPaper app.'
+      res.ok
+        ? res.path
+          ? `Copy saved to ${res.path}`
+          : 'Copy saved to Phone Downloads/RajPaper!'
+        : res.error || 'Downloads folder me save nahi ho paya.'
     );
+    return res;
   }, []);
 
   useEffect(() => {

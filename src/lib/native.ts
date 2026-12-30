@@ -254,8 +254,17 @@ interface RajPaperNativeBridge {
     savePublicCopy: boolean
   ) => string;
   exportSavedCopy?: (url: string, title: string, board: string, paperCode: string) => boolean;
+  exportSavedCopyDetail?: (url: string, title: string, board: string, paperCode: string) => string;
+  exportSavedCopyAsync?: (
+    url: string,
+    title: string,
+    board: string,
+    paperCode: string,
+    reqId: string
+  ) => void;
   deleteOffline?: (url: string) => boolean;
   cancelDownload?: (url: string) => void;
+  requestPageDataUrl?: (url: string, pageIdx: number, widthPx: number, reqId: string) => void;
 }
 
 type DownloadListener = (evt: NativeDownloadEvent) => void;
@@ -372,6 +381,42 @@ export function cancelNativePdfDownload(url: string): void {
   }
 }
 
+export interface NativeExportResult {
+  ok: boolean;
+  fileName?: string;
+  path?: string;
+  error?: string;
+}
+
+interface NativeExportEvent extends NativeExportResult {
+  reqId: string;
+}
+
+const pendingExportRequests = new Map<
+  string,
+  { resolve: (res: NativeExportResult) => void; timer: number }
+>();
+let exportReqSeq = 0;
+
+function ensureGlobalExportHook(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as { __rpExportEvent?: (evt: NativeExportEvent) => void };
+  if (!w.__rpExportEvent) {
+    w.__rpExportEvent = (evt: NativeExportEvent) => {
+      const entry = pendingExportRequests.get(evt.reqId);
+      if (!entry) return;
+      pendingExportRequests.delete(evt.reqId);
+      window.clearTimeout(entry.timer);
+      entry.resolve({
+        ok: Boolean(evt.ok),
+        fileName: evt.fileName,
+        path: evt.path,
+        error: evt.error,
+      });
+    };
+  }
+}
+
 export function exportNativeSavedCopy(input: {
   url: string;
   title: string;
@@ -385,6 +430,53 @@ export function exportNativeSavedCopy(input: {
   } catch {
     return false;
   }
+}
+
+export function exportNativeSavedCopyAsync(input: {
+  url: string;
+  title: string;
+  board: string;
+  paperCode?: string;
+}): Promise<NativeExportResult> {
+  const b = getNativePdfBridge();
+  if (!b) {
+    return Promise.resolve({ ok: false, error: 'Native PDF engine unavailable.' });
+  }
+  if (b.exportSavedCopyAsync) {
+    ensureGlobalExportHook();
+    const reqId = `e_${Date.now()}_${++exportReqSeq}`;
+    return new Promise<NativeExportResult>((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (pendingExportRequests.delete(reqId)) {
+          resolve({ ok: false, error: 'Save timed out. Please try again.' });
+        }
+      }, 25000);
+      pendingExportRequests.set(reqId, { resolve, timer });
+      try {
+        b.exportSavedCopyAsync!(input.url, input.title, input.board, input.paperCode || '', reqId);
+      } catch (err) {
+        pendingExportRequests.delete(reqId);
+        window.clearTimeout(timer);
+        resolve({ ok: false, error: err instanceof Error ? err.message : 'Save failed.' });
+      }
+    });
+  }
+  if (b.exportSavedCopyDetail) {
+    try {
+      const parsed = JSON.parse(
+        b.exportSavedCopyDetail(input.url, input.title, input.board, input.paperCode || '')
+      ) as NativeExportResult;
+      return Promise.resolve(parsed);
+    } catch {
+      // Fallback below
+    }
+  }
+  const ok = exportNativeSavedCopy(input);
+  return Promise.resolve({
+    ok,
+    path: ok ? 'Downloads/RajPaper/' : undefined,
+    error: ok ? undefined : 'Downloads folder me save nahi ho paya. Updated APK install karein.',
+  });
 }
 
 export function deleteOfflinePdf(url: string): boolean {
@@ -404,5 +496,65 @@ export function getNativePdfPageUrl(url: string, pageIndex: number, widthPx: num
 
 export function getNativePdfFileUrl(url: string): string {
   return `https://localhost/__rp_pdf/file?url=${encodeURIComponent(url)}`;
+}
+
+interface NativePageEvent {
+  reqId: string;
+  ok: boolean;
+  dataUrl?: string;
+  error?: string;
+}
+
+const pendingPageRequests = new Map<
+  string,
+  { resolve: (dataUrl: string) => void; reject: (err: Error) => void; timer: number }
+>();
+let pageReqSeq = 0;
+
+function ensureGlobalPageHook(): void {
+  if (typeof window === 'undefined') return;
+  const w = window as unknown as { __rpPageEvent?: (evt: NativePageEvent) => void };
+  if (!w.__rpPageEvent) {
+    w.__rpPageEvent = (evt: NativePageEvent) => {
+      const entry = pendingPageRequests.get(evt.reqId);
+      if (!entry) return;
+      pendingPageRequests.delete(evt.reqId);
+      window.clearTimeout(entry.timer);
+      if (evt.ok && evt.dataUrl) {
+        entry.resolve(evt.dataUrl);
+      } else {
+        entry.reject(new Error(evt.error || 'Page render failed'));
+      }
+    };
+  }
+}
+
+export function requestNativePdfPageDataUrl(
+  url: string,
+  pageIndex: number,
+  widthPx: number
+): Promise<string> {
+  ensureGlobalPageHook();
+  const b = getNativePdfBridge();
+  if (!b?.requestPageDataUrl) {
+    return Promise.reject(new Error('Update RajPaper APK to enable instant in-app page rendering.'));
+  }
+  const w = Math.max(360, Math.min(1800, Math.round(widthPx)));
+  const reqId = `p_${Date.now()}_${++pageReqSeq}`;
+  return new Promise<string>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (pendingPageRequests.delete(reqId)) {
+        reject(new Error('PDF page render timed out.'));
+      }
+    }, 20000);
+    pendingPageRequests.set(reqId, { resolve, reject, timer });
+    try {
+      b.requestPageDataUrl!(url, pageIndex, w, reqId);
+    } catch (err) {
+      pendingPageRequests.delete(reqId);
+      window.clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error('Page render bridge failed.'));
+    }
+  });
 }
 

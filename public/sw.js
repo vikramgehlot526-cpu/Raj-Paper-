@@ -1,4 +1,4 @@
-const CACHE_NAME = 'rajpaper-shell-v3';
+const CACHE_NAME = 'rajpaper-shell-v4';
 const APP_SHELL = ['/', '/manifest.webmanifest', '/brand-logo.png', '/favicon.png', '/ic-badge-rp.png', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {
@@ -26,6 +26,9 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Never intercept native Android PdfRenderer bridge routes inside RajPaper.apk
+  if (url.pathname.startsWith('/__rp_pdf/')) return;
 
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { isNativeAndroidApp } from './native.ts';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -77,6 +78,16 @@ export function useOnlineStatus(): boolean {
 
 export async function registerAppServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
+  // Inside RajPaper.apk, disable SW so Android WebView shouldInterceptRequest directly serves local assets & PDF pages
+  if (isNativeAndroidApp()) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+    } catch {
+      // Ignore cleanup errors
+    }
+    return null;
+  }
   try {
     const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
     void reg.update().catch(() => undefined);

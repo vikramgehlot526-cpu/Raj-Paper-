@@ -387,16 +387,20 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.pdf.PdfRenderer;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.util.LruCache;
 import android.view.View;
 import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -484,13 +488,33 @@ public class MainActivity extends BridgeActivity {
                         Uri uri = request.getUrl();
                         String host = uri.getHost();
                         String path = uri.getPath();
-                        if ("localhost".equalsIgnoreCase(host) && path != null && path.startsWith("/__rp_pdf/")) {
+                        if (("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)) && path != null && path.startsWith("/__rp_pdf/")) {
                             return pdfEngine.intercept(uri);
                         }
                     }
                     return super.shouldInterceptRequest(view, request);
                 }
             });
+
+            // Also intercept /__rp_pdf/* if an older cached Service Worker forwards the request (Android 7+)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    ServiceWorkerController.getInstance().setServiceWorkerClient(new ServiceWorkerClient() {
+                        @Override
+                        public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                            if (request != null && request.getUrl() != null) {
+                                Uri uri = request.getUrl();
+                                String host = uri.getHost();
+                                String path = uri.getPath();
+                                if (("localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)) && path != null && path.startsWith("/__rp_pdf/")) {
+                                    return pdfEngine.intercept(uri);
+                                }
+                            }
+                            return null;
+                        }
+                    });
+                } catch (Exception ignored) {}
+            }
 
             // Keep every PDF download INSIDE RajPaper.apk instead of opening Chrome/Brave
             appWebView.setDownloadListener(new DownloadListener() {
@@ -561,6 +585,7 @@ public class MainActivity extends BridgeActivity {
         private final File storeDir;
         private final File indexFile;
         private final ExecutorService executor = Executors.newFixedThreadPool(2);
+        private final ExecutorService renderExecutor = Executors.newSingleThreadExecutor();
         private final ConcurrentHashMap<String, AtomicBoolean> activeDownloads = new ConcurrentHashMap<>();
         private final Object indexLock = new Object();
         private final Object pdfLock = new Object();
@@ -1034,43 +1059,120 @@ public class MainActivity extends BridgeActivity {
             return base + ".pdf";
         }
 
-        private boolean exportToPublicDownloads(File srcFile, String fileName) {
+        private JSONObject buildExportResult(boolean ok, String fileName, String path, String error) {
+            JSONObject obj = new JSONObject();
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ContentResolver resolver = context.getContentResolver();
-                    ContentValues values = new ContentValues();
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
-                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RajPaper");
-                    values.put(MediaStore.Downloads.IS_PENDING, 1);
-                    Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                    if (itemUri == null) return false;
-                    try (InputStream in = new FileInputStream(srcFile);
-                         OutputStream out = resolver.openOutputStream(itemUri)) {
-                        if (out == null) return false;
-                        byte[] buf = new byte[16384];
-                        int n;
-                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                obj.put("ok", ok);
+                if (fileName != null) obj.put("fileName", fileName);
+                if (path != null) obj.put("path", path);
+                if (error != null) obj.put("error", error);
+            } catch (Exception ignored) {}
+            return obj;
+        }
+
+        private String withUniqueSuffix(String fileName) {
+            String stem = fileName.endsWith(".pdf") ? fileName.substring(0, fileName.length() - 4) : fileName;
+            return stem + "_" + (System.currentTimeMillis() % 100000) + ".pdf";
+        }
+
+        private JSONObject exportToPublicDownloadsDetail(File srcFile, String fileName) {
+            if (srcFile == null || !srcFile.exists() || srcFile.length() < 100) {
+                return buildExportResult(false, fileName, null, "PDF file app storage me nahi mili.");
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = context.getContentResolver();
+                String[] candidates = new String[] { fileName, withUniqueSuffix(fileName) };
+                Exception lastErr = null;
+                for (String targetName : candidates) {
+                    Uri itemUri = null;
+                    try {
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.Downloads.DISPLAY_NAME, targetName);
+                        values.put(MediaStore.Downloads.MIME_TYPE, "application/pdf");
+                        values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RajPaper");
+                        values.put(MediaStore.Downloads.IS_PENDING, 1);
+                        itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                        if (itemUri == null) {
+                            lastErr = new Exception("MediaStore insert returned null");
+                            continue;
+                        }
+                        try (InputStream in = new FileInputStream(srcFile);
+                             OutputStream out = resolver.openOutputStream(itemUri)) {
+                            if (out == null) {
+                                throw new Exception("Could not open Downloads output stream");
+                            }
+                            byte[] buf = new byte[16384];
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                out.write(buf, 0, n);
+                            }
+                            out.flush();
+                        }
+                        values.clear();
+                        values.put(MediaStore.Downloads.IS_PENDING, 0);
+                        resolver.update(itemUri, values, null, null);
+                        return buildExportResult(true, targetName, "Downloads/RajPaper/" + targetName, null);
+                    } catch (Exception e) {
+                        lastErr = e;
+                        if (itemUri != null) {
+                            try { resolver.delete(itemUri, null, null); } catch (Exception ignored) {}
+                        }
                     }
-                    values.clear();
-                    values.put(MediaStore.Downloads.IS_PENDING, 0);
-                    resolver.update(itemUri, values, null, null);
-                    return true;
-                } else {
+                }
+                String reason = lastErr != null && lastErr.getMessage() != null
+                    ? lastErr.getMessage()
+                    : "Downloads folder me save nahi ho paya.";
+                return buildExportResult(false, fileName, null, reason);
+            } else {
+                try {
                     File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "RajPaper");
-                    if (!dl.exists()) dl.mkdirs();
+                    if (!dl.exists() && !dl.mkdirs()) {
+                        return buildExportResult(false, fileName, null, "Storage permission allow karein (App Settings > Permissions).");
+                    }
                     File dest = new File(dl, fileName);
+                    if (dest.exists()) {
+                        dest = new File(dl, withUniqueSuffix(fileName));
+                    }
                     try (InputStream in = new FileInputStream(srcFile);
                          OutputStream out = new FileOutputStream(dest)) {
                         byte[] buf = new byte[16384];
                         int n;
                         while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                        out.flush();
                     }
-                    return true;
+                    try {
+                        MediaScannerConnection.scanFile(
+                            context,
+                            new String[] { dest.getAbsolutePath() },
+                            new String[] { "application/pdf" },
+                            null
+                        );
+                    } catch (Exception ignored) {}
+                    return buildExportResult(true, dest.getName(), "Downloads/RajPaper/" + dest.getName(), null);
+                } catch (SecurityException se) {
+                    return buildExportResult(false, fileName, null, "Storage permission allow karein (App Settings > Permissions).");
+                } catch (Exception e) {
+                    return buildExportResult(false, fileName, null, e.getMessage() != null ? e.getMessage() : "Downloads me save nahi ho paya.");
                 }
-            } catch (Exception e) {
-                return false;
             }
+        }
+
+        private boolean exportToPublicDownloads(File srcFile, String fileName) {
+            return exportToPublicDownloadsDetail(srcFile, fileName).optBoolean("ok", false);
+        }
+
+        private void emitExportEvent(final String reqId, final JSONObject result) {
+            if (webView == null) return;
+            try {
+                result.put("reqId", reqId);
+                final String js = "if(window.__rpExportEvent){window.__rpExportEvent(" + result.toString() + ");}";
+                webView.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        webView.evaluateJavascript(js, null);
+                    }
+                });
+            } catch (Exception ignored) {}
         }
 
         @JavascriptInterface
@@ -1167,6 +1269,24 @@ public class MainActivity extends BridgeActivity {
             File f = pdfFileForUrl(url);
             if (!f.exists() || f.length() < 100) return false;
             return exportToPublicDownloads(f, sanitizeFileName(title, board, paperCode));
+        }
+
+        @JavascriptInterface
+        public String exportSavedCopyDetail(String url, String title, String board, String paperCode) {
+            File f = pdfFileForUrl(url);
+            return exportToPublicDownloadsDetail(f, sanitizeFileName(title, board, paperCode)).toString();
+        }
+
+        @JavascriptInterface
+        public void exportSavedCopyAsync(final String url, final String title, final String board, final String paperCode, final String reqId) {
+            executor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    File f = pdfFileForUrl(url);
+                    JSONObject result = exportToPublicDownloadsDetail(f, sanitizeFileName(title, board, paperCode));
+                    emitExportEvent(reqId, result);
+                }
+            });
         }
 
         @JavascriptInterface
@@ -1398,6 +1518,88 @@ public class MainActivity extends BridgeActivity {
             return "started";
         }
 
+        private byte[] renderPageJpegBytes(File f, String hash, int pageIdx, int reqW) throws Exception {
+            int safeW = Math.max(360, Math.min(2048, reqW));
+            String cacheKey = hash + "_" + pageIdx + "_" + safeW;
+            byte[] cached = pageCache.get(cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+            byte[] jpegBytes;
+            synchronized (pdfLock) {
+                ensureRendererLocked(hash, f);
+                if (pageIdx < 0 || pageIdx >= currentRenderer.getPageCount()) {
+                    throw new IndexOutOfBoundsException("Page out of range");
+                }
+                PdfRenderer.Page page = currentRenderer.openPage(pageIdx);
+                try {
+                    int pw = Math.max(1, page.getWidth());
+                    int ph = Math.max(1, page.getHeight());
+                    int targetW = safeW;
+                    int targetH = (int) Math.round(((double) targetW * ph) / pw);
+                    if (targetH > 3600) {
+                        targetH = 3600;
+                        targetW = Math.max(1, (int) Math.round(((double) targetH * pw) / ph));
+                    }
+                    Bitmap bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                    bitmap.eraseColor(Color.WHITE);
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 86, bos);
+                    bitmap.recycle();
+                    jpegBytes = bos.toByteArray();
+                } finally {
+                    page.close();
+                }
+            }
+            pageCache.put(cacheKey, jpegBytes);
+            return jpegBytes;
+        }
+
+        private void emitPageEvent(final String reqId, final boolean ok, final String dataUrl, final String error) {
+            if (webView == null) return;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("reqId", reqId);
+                payload.put("ok", ok);
+                if (dataUrl != null) payload.put("dataUrl", dataUrl);
+                if (error != null) payload.put("error", error);
+                final String js = "if(window.__rpPageEvent){window.__rpPageEvent(" + payload.toString() + ");}";
+                webView.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        webView.evaluateJavascript(js, null);
+                    }
+                });
+            } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
+        public void requestPageDataUrl(final String rawUrl, final int pageIdx, final int reqW, final String reqId) {
+            renderExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (rawUrl == null || rawUrl.isEmpty()) {
+                            emitPageEvent(reqId, false, null, "Missing PDF url");
+                            return;
+                        }
+                        String hash = sha256(normalizeUrl(rawUrl));
+                        File f = new File(storeDir, hash + ".pdf");
+                        if (!f.exists() || f.length() < 100) {
+                            emitPageEvent(reqId, false, null, "PDF not saved inside app");
+                            return;
+                        }
+                        byte[] jpeg = renderPageJpegBytes(f, hash, pageIdx, reqW);
+                        String b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
+                        emitPageEvent(reqId, true, "data:image/jpeg;base64," + b64, null);
+                    } catch (Exception e) {
+                        emitPageEvent(reqId, false, null, e.getMessage() != null ? e.getMessage() : "PDF page render failed");
+                    }
+                }
+            });
+        }
+
         WebResourceResponse intercept(Uri uri) {
             try {
                 String path = uri.getPath();
@@ -1414,6 +1616,9 @@ public class MainActivity extends BridgeActivity {
                 if ("/__rp_pdf/file".equals(path)) {
                     Map<String, String> headers = new HashMap<>();
                     headers.put("Cache-Control", "private, max-age=3600");
+                    headers.put("Access-Control-Allow-Origin", "*");
+                    headers.put("Content-Type", "application/pdf");
+                    headers.put("Content-Length", String.valueOf(f.length()));
                     return new WebResourceResponse(
                         "application/pdf",
                         null,
@@ -1429,43 +1634,12 @@ public class MainActivity extends BridgeActivity {
                     int reqW = 900;
                     try { pageIdx = Integer.parseInt(uri.getQueryParameter("page")); } catch (Exception ignored) {}
                     try { reqW = Integer.parseInt(uri.getQueryParameter("w")); } catch (Exception ignored) {}
-                    reqW = Math.max(360, Math.min(2048, reqW));
-
-                    String cacheKey = hash + "_" + pageIdx + "_" + reqW;
-                    byte[] cached = pageCache.get(cacheKey);
-                    if (cached != null) {
-                        return imgResp(cached);
+                    try {
+                        byte[] jpegBytes = renderPageJpegBytes(f, hash, pageIdx, reqW);
+                        return imgResp(jpegBytes);
+                    } catch (IndexOutOfBoundsException oob) {
+                        return textResp(404, "Page out of range");
                     }
-
-                    byte[] jpegBytes;
-                    synchronized (pdfLock) {
-                        ensureRendererLocked(hash, f);
-                        if (pageIdx < 0 || pageIdx >= currentRenderer.getPageCount()) {
-                            return textResp(404, "Page out of range");
-                        }
-                        PdfRenderer.Page page = currentRenderer.openPage(pageIdx);
-                        try {
-                            int pw = Math.max(1, page.getWidth());
-                            int ph = Math.max(1, page.getHeight());
-                            int targetW = reqW;
-                            int targetH = (int) Math.round(((double) targetW * ph) / pw);
-                            if (targetH > 3600) {
-                                targetH = 3600;
-                                targetW = Math.max(1, (int) Math.round(((double) targetH * pw) / ph));
-                            }
-                            Bitmap bitmap = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
-                            bitmap.eraseColor(Color.WHITE);
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                            ByteArrayOutputStream bos = new ByteArrayOutputStream(64 * 1024);
-                            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, bos);
-                            bitmap.recycle();
-                            jpegBytes = bos.toByteArray();
-                        } finally {
-                            page.close();
-                        }
-                    }
-                    pageCache.put(cacheKey, jpegBytes);
-                    return imgResp(jpegBytes);
                 }
                 return textResp(404, "Unknown route");
             } catch (Exception e) {
@@ -1476,6 +1650,9 @@ public class MainActivity extends BridgeActivity {
         private WebResourceResponse imgResp(byte[] bytes) {
             Map<String, String> headers = new HashMap<>();
             headers.put("Cache-Control", "private, max-age=3600");
+            headers.put("Access-Control-Allow-Origin", "*");
+            headers.put("Content-Type", "image/jpeg");
+            headers.put("Content-Length", String.valueOf(bytes.length));
             return new WebResourceResponse(
                 "image/jpeg",
                 null,
@@ -1487,12 +1664,14 @@ public class MainActivity extends BridgeActivity {
         }
 
         private WebResourceResponse textResp(int code, String msg) {
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", "*");
             return new WebResourceResponse(
                 "text/plain",
                 "UTF-8",
                 code,
                 code == 404 ? "Not Found" : "Error",
-                new HashMap<String, String>(),
+                headers,
                 new ByteArrayInputStream(msg.getBytes(StandardCharsets.UTF_8))
             );
         }
@@ -1502,6 +1681,7 @@ public class MainActivity extends BridgeActivity {
                 closeRendererLocked();
             }
             executor.shutdownNow();
+            renderExecutor.shutdownNow();
             pageCache.evictAll();
         }
     }

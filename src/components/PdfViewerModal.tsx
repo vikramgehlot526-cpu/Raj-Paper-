@@ -17,13 +17,14 @@ import type { ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
 import {
   cancelNativePdfDownload,
-  exportNativeSavedCopy,
+  exportNativeSavedCopyAsync,
   getNativePdfInfo,
   getNativePdfPageUrl,
   hasNativePdfEngine,
   hasOfflinePdf,
   isNativeAndroidApp,
   openInAppBrowser,
+  requestNativePdfPageDataUrl,
   startNativePdfDownload,
   subscribeNativeDownloadEvents,
   type NativePdfInfo,
@@ -75,6 +76,184 @@ function setCachedPdf(url: string, bytes: Uint8Array): void {
   }
 }
 
+interface NativePdfPageProps {
+  url: string;
+  title: string;
+  pageIndex: number;
+  totalPages: number;
+  displayWidth: number;
+  renderPx: number;
+  ratio: number;
+  scrollRoot: HTMLElement | null;
+  preferDataUrl: boolean;
+  onFallbackTriggered: () => void;
+}
+
+function NativePdfPage({
+  url,
+  title,
+  pageIndex,
+  totalPages,
+  displayWidth,
+  renderPx,
+  ratio,
+  scrollRoot,
+  preferDataUrl,
+  onFallbackTriggered,
+}: NativePdfPageProps) {
+  const estH = Math.max(180, Math.round(displayWidth * ratio));
+  const wPx = Math.round(displayWidth);
+  const directUrl = useMemo(
+    () => getNativePdfPageUrl(url, pageIndex, renderPx),
+    [url, pageIndex, renderPx]
+  );
+
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(pageIndex < 3);
+  const [imgSrc, setImgSrc] = useState<string | null>(preferDataUrl ? null : directUrl);
+  const [loaded, setLoaded] = useState(false);
+  const [usedFallback, setUsedFallback] = useState(preferDataUrl);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
+
+  // Sync mode when url/zoom changes or sibling page triggers fallback
+  useEffect(() => {
+    setLoaded(false);
+    setPageError(null);
+    if (preferDataUrl) {
+      setUsedFallback(true);
+      setImgSrc(null);
+    } else {
+      setUsedFallback(false);
+      setImgSrc(directUrl);
+    }
+  }, [directUrl, preferDataUrl, retryTick]);
+
+  // Lazy-observe for background-thread fallback rendering so huge PDFs stay lightweight
+  useEffect(() => {
+    if (!usedFallback) return;
+    if (pageIndex < 3) {
+      setInView(true);
+      return;
+    }
+    const el = wrapperRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setInView(true);
+          } else if (totalPages > 16 && pageIndex >= 3) {
+            setInView(false);
+          }
+        }
+      },
+      { root: scrollRoot, rootMargin: '900px 0px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [usedFallback, pageIndex, totalPages, scrollRoot]);
+
+  // Fetch JPEG data URL on Android native background thread when fallback mode is active
+  useEffect(() => {
+    if (!usedFallback || !inView) {
+      if (usedFallback && !inView) {
+        setImgSrc(null);
+        setLoaded(false);
+      }
+      return;
+    }
+    let cancelled = false;
+    setPageError(null);
+    requestNativePdfPageDataUrl(url, pageIndex, renderPx)
+      .then((dataUrl) => {
+        if (cancelled) return;
+        setImgSrc(dataUrl);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPageError(err instanceof Error ? err.message : 'Page render failed');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usedFallback, inView, url, pageIndex, renderPx, retryTick]);
+
+  const handleImgError = () => {
+    if (!usedFallback) {
+      setUsedFallback(true);
+      setImgSrc(null);
+      setLoaded(false);
+      onFallbackTriggered();
+      return;
+    }
+    setPageError('Could not decode PDF page image.');
+  };
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="mx-auto mb-3 overflow-hidden rounded-md bg-white shadow-lg"
+      style={{ width: `${wPx}px` }}
+    >
+      <div
+        className="relative w-full bg-[#FAF8F4]"
+        style={{ minHeight: loaded ? undefined : `${estH}px` }}
+      >
+        {!loaded && !pageError && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#FAF8F4] text-[#8A8175]">
+            <Loader2 className="h-5 w-5 animate-spin text-[#051A4B]/60" />
+            <span className="font-mono text-[10px]">Loading page {pageIndex + 1}…</span>
+          </div>
+        )}
+        {pageError ? (
+          <div
+            className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-center"
+            style={{ minHeight: `${Math.max(200, estH)}px` }}
+          >
+            <p className="text-xs font-medium text-[#181C24]">Page {pageIndex + 1} load nahi hua</p>
+            <p className="max-w-xs text-[11px] text-[#6E7684]">{pageError}</p>
+            <button
+              type="button"
+              onClick={() => setRetryTick((t) => t + 1)}
+              className="mt-1 inline-flex h-8 items-center gap-1 rounded-md bg-[#051A4B] px-3 text-[11px] font-medium text-white hover:bg-[#0B2A70]"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>Retry Page</span>
+            </button>
+          </div>
+        ) : (
+          imgSrc && (
+            <img
+              key={usedFallback ? 'data' : 'url'}
+              src={imgSrc}
+              alt={`${title} page ${pageIndex + 1}`}
+              loading={pageIndex < 2 ? 'eager' : 'lazy'}
+              decoding="async"
+              onLoad={() => setLoaded(true)}
+              onError={handleImgError}
+              style={{
+                width: `${wPx}px`,
+                maxWidth: 'none',
+                display: 'block',
+                backgroundColor: '#FFFFFF',
+                opacity: loaded ? 1 : 0,
+                transition: 'opacity 140ms ease',
+              }}
+            />
+          )
+        )}
+      </div>
+      <div className="bg-[#F2EFE9] px-2 py-1 text-center font-mono text-[10px] text-[#555E6B] tabular-nums">
+        Page {pageIndex + 1} / {totalPages}
+      </div>
+    </div>
+  );
+}
+
 export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalProps) {
   const isLocal = Boolean(doc.isLocalUpload && doc.localUploadId);
   const directUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf` : doc.url;
@@ -98,9 +277,16 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
     typeof window === 'undefined' ? 390 : window.innerWidth
   );
 
+  const [preferDataUrl, setPreferDataUrl] = useState(false);
+
   const pagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const viewerScrollRef = useRef<HTMLDivElement | null>(null);
   const renderTaskIdRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setPreferDataUrl(false);
+  }, [doc.url]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -499,19 +685,22 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
     };
   }, [useNativeEngine, pdfBytes, zoom]);
 
-  const handleNativeSaveCopy = () => {
+  const handleNativeSaveCopy = async () => {
     if (!useNativeEngine) return;
     if (hasOfflinePdf(doc.url)) {
-      const ok = exportNativeSavedCopy({
+      showToast('Saving copy to Downloads/RajPaper…');
+      const res = await exportNativeSavedCopyAsync({
         url: doc.url,
         title: doc.title,
         board: doc.board,
         paperCode: doc.paperCode,
       });
       showToast(
-        ok
-          ? 'Saved to Downloads/RajPaper & inside app!'
-          : 'Already saved offline inside RajPaper app!'
+        res.ok
+          ? res.path
+            ? `Saved to ${res.path}`
+            : 'Saved to Downloads/RajPaper & inside app!'
+          : res.error || 'Downloads folder me save nahi ho paya.'
       );
       return;
     }
@@ -657,7 +846,7 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
       )}
 
       {/* Viewer Body */}
-      <div className="relative flex-1 overflow-auto bg-[#2D3138] sm:rounded-b-lg">
+      <div ref={viewerScrollRef} className="relative flex-1 overflow-auto bg-[#2D3138] sm:rounded-b-lg">
         {status === 'loading' && (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
             <Loader2 className="h-9 w-9 animate-spin text-[#D8B256]" />
@@ -708,36 +897,24 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
           </div>
         )}
 
-        {/* Native Android PdfRenderer Page Stack (100% in-app, 0ms offline, lazy loading) */}
+        {/* Native Android PdfRenderer Page Stack (100% in-app, 0ms offline, lazy loading + auto fallback) */}
         {status === 'native' && nativePages.length > 0 && (
           <div className="min-h-full overflow-x-auto px-2 py-3 pb-[calc(env(safe-area-inset-bottom)+1.5rem)]">
-            {nativePages.map((pg) => {
-              const estH = Math.round(nativeDisplayWidth * pg.ratio);
-              return (
-                <div
-                  key={`${pg.index}-${nativeRenderPx}`}
-                  className="mx-auto mb-3 overflow-hidden rounded-md bg-white shadow-lg"
-                  style={{ width: `${Math.round(nativeDisplayWidth)}px` }}
-                >
-                  <img
-                    src={getNativePdfPageUrl(doc.url, pg.index, nativeRenderPx)}
-                    alt={`${doc.title} page ${pg.index + 1}`}
-                    loading={pg.index < 2 ? 'eager' : 'lazy'}
-                    decoding="async"
-                    style={{
-                      width: `${Math.round(nativeDisplayWidth)}px`,
-                      minHeight: `${Math.max(180, estH)}px`,
-                      maxWidth: 'none',
-                      display: 'block',
-                      backgroundColor: '#FFFFFF',
-                    }}
-                  />
-                  <div className="bg-[#F2EFE9] px-2 py-1 text-center font-mono text-[10px] text-[#555E6B] tabular-nums">
-                    Page {pg.index + 1} / {nativePages.length}
-                  </div>
-                </div>
-              );
-            })}
+            {nativePages.map((pg) => (
+              <NativePdfPage
+                key={`${doc.url}-${pg.index}-${nativeRenderPx}`}
+                url={doc.url}
+                title={doc.title}
+                pageIndex={pg.index}
+                totalPages={nativePages.length}
+                displayWidth={nativeDisplayWidth}
+                renderPx={nativeRenderPx}
+                ratio={pg.ratio}
+                scrollRoot={viewerScrollRef.current}
+                preferDataUrl={preferDataUrl}
+                onFallbackTriggered={() => setPreferDataUrl(true)}
+              />
+            ))}
           </div>
         )}
 

@@ -1,7 +1,8 @@
-import { CheckCircle2, Download, Eye, FolderDown, HardDrive, Trash2, Upload, X } from 'lucide-react';
+import { Check, CheckCircle2, Download, Eye, FolderDown, HardDrive, Loader2, Trash2, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import type { ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
-import type { NativeOfflinePdfItem } from '../lib/native.ts';
+import type { NativeExportResult, NativeOfflinePdfItem } from '../lib/native.ts';
 
 interface DownloadsDrawerProps {
   open: boolean;
@@ -9,7 +10,7 @@ interface DownloadsDrawerProps {
   items: NativeOfflinePdfItem[];
   onClose: () => void;
   onViewPdf: (doc: ViewerDocument) => void;
-  onExportCopy: (item: NativeOfflinePdfItem) => void;
+  onExportCopy: (item: NativeOfflinePdfItem) => Promise<NativeExportResult>;
   onDelete: (url: string) => void;
   onOpenUpload: () => void;
 }
@@ -34,9 +35,51 @@ export function DownloadsDrawer({
   onDelete,
   onOpenUpload,
 }: DownloadsDrawerProps) {
+  const [exportingUrl, setExportingUrl] = useState<string | null>(null);
+  const [exportedUrls, setExportedUrls] = useState<Record<string, boolean>>({});
+  const [statusBanner, setStatusBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const bannerTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setStatusBanner(null);
+      setExportingUrl(null);
+    }
+    return () => {
+      if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const totalBytes = items.reduce((acc, item) => acc + (item.sizeBytes || 0), 0);
+
+  const handleSaveTap = async (item: NativeOfflinePdfItem) => {
+    if (exportingUrl) return;
+    setExportingUrl(item.url);
+    setStatusBanner(null);
+    try {
+      const res = await onExportCopy(item);
+      if (res.ok) {
+        setExportedUrls((prev) => ({ ...prev, [item.url]: true }));
+        setStatusBanner({
+          ok: true,
+          text: res.path
+            ? `Saved to ${res.path}`
+            : 'Saved to Phone Downloads/RajPaper!',
+        });
+      } else {
+        setStatusBanner({
+          ok: false,
+          text: res.error || 'Downloads folder me save nahi ho paya.',
+        });
+      }
+      if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = window.setTimeout(() => setStatusBanner(null), 4500);
+    } finally {
+      setExportingUrl(null);
+    }
+  };
 
   return (
     <div
@@ -98,6 +141,28 @@ export function DownloadsDrawer({
             <span>Upload</span>
           </button>
         </div>
+
+        {/* Inline Save Status Banner (always visible inside drawer!) */}
+        {statusBanner && (
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-2 border-b px-4 py-2 text-xs font-medium ${
+              statusBanner.ok
+                ? 'border-[#1C5A3C]/20 bg-[#EBF5EE] text-[#1C5A3C]'
+                : 'border-[#9A4B26]/20 bg-[#FDF2EC] text-[#9A4B26]'
+            }`}
+          >
+            <span className="truncate">{statusBanner.text}</span>
+            <button
+              type="button"
+              onClick={() => setStatusBanner(null)}
+              aria-label="Dismiss message"
+              className="shrink-0 opacity-70 hover:opacity-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* List */}
         <div className="flex-1 overflow-y-auto p-3 space-y-2.5 pb-[calc(env(safe-area-inset-bottom)+1rem)]">
@@ -184,13 +249,32 @@ export function DownloadsDrawer({
                     {isNativeEngine && (
                       <button
                         type="button"
-                        onClick={() => onExportCopy(item)}
+                        disabled={exportingUrl === item.url}
+                        onClick={() => void handleSaveTap(item)}
                         title="Save a copy to Phone Downloads/RajPaper"
                         aria-label="Save copy to Downloads"
-                        className="rp-press inline-flex h-8 items-center gap-1 rounded-lg border border-[#C9C0B2] bg-white px-2.5 text-[11px] font-medium text-[#181C24] hover:border-[#051A4B]"
+                        className={`rp-press inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-[11px] font-medium transition-colors ${
+                          exportedUrls[item.url]
+                            ? 'border-[#1C5A3C]/40 bg-[#EBF5EE] text-[#1C5A3C]'
+                            : 'border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#051A4B]'
+                        } ${exportingUrl === item.url ? 'opacity-70' : ''}`}
                       >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Save</span>
+                        {exportingUrl === item.url ? (
+                          <>
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            <span>Saving…</span>
+                          </>
+                        ) : exportedUrls[item.url] ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            <span>Saved</span>
+                          </>
+                        ) : (
+                          <>
+                            <Download className="h-3.5 w-3.5" />
+                            <span>Save</span>
+                          </>
+                        )}
                       </button>
                     )}
                     <button
