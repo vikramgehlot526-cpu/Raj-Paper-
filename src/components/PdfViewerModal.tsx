@@ -1005,7 +1005,7 @@ export function PdfViewerModal({
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>Open in In-App Browser</span>
               </button>
-              {doc.board === 'RSSB' && (errorMsg || '').includes('404') && (
+              {doc.board === 'RSSB' && (
                 <button
                   type="button"
                   onClick={() => void openInAppBrowser('https://rssb.rajasthan.gov.in/oldpapers')}

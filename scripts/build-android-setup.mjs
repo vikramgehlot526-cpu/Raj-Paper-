@@ -921,14 +921,29 @@ public class MainActivity extends BridgeActivity {
             return collected;
         }
 
-        private void addUniqueUrl(List<String> list, String candidate) {
-            if (candidate == null || candidate.isEmpty()) return;
-            if (!list.contains(candidate)) list.add(candidate);
+        private static class PdfCandidate {
+            final String url;
+            final String referer;
+            PdfCandidate(String url, String referer) {
+                this.url = url;
+                this.referer = referer;
+            }
         }
 
-        private List<String> buildCandidateUrls(String normUrl) {
-            List<String> list = new ArrayList<>();
-            addUniqueUrl(list, normUrl);
+        private void addUniqueCandidate(List<PdfCandidate> list, String candidateUrl, String referer) {
+            if (candidateUrl == null || candidateUrl.isEmpty()) return;
+            for (PdfCandidate existing : list) {
+                if (existing.url.equals(candidateUrl) &&
+                    ((existing.referer == null && referer == null) ||
+                     (existing.referer != null && existing.referer.equals(referer)))) {
+                    return;
+                }
+            }
+            list.add(new PdfCandidate(candidateUrl, referer));
+        }
+
+        private List<PdfCandidate> buildCandidateRequests(String normUrl) {
+            List<PdfCandidate> list = new ArrayList<>();
             try {
                 URL u = new URL(normUrl);
                 String host = u.getHost().toLowerCase();
@@ -940,37 +955,49 @@ public class MainActivity extends BridgeActivity {
                     fileName = path.substring(lastSlash + 1);
                 }
 
+                // Attempt 0: exact URL with NO Referer (matches opening directly in Chrome/Brave)
+                addUniqueCandidate(list, normUrl, null);
+
                 if ("rssb.rajasthan.gov.in".equals(host) || "rsmssb.rajasthan.gov.in".equals(host)) {
-                    String altHost = "rssb.rajasthan.gov.in".equals(host)
-                        ? "rsmssb.rajasthan.gov.in"
-                        : "rssb.rajasthan.gov.in";
+                    // Only migrate legacy rsmssb -> active rssb; NEVER fall back from rssb -> dead rsmssb IP
+                    String activeHost = "rssb.rajasthan.gov.in";
+                    String activeUrl = "rsmssb.rajasthan.gov.in".equals(host)
+                        ? replaceHostPrefix(normUrl, host, activeHost)
+                        : normUrl;
+                    String rssbRef = proto + "://" + activeHost + "/oldpapers";
 
-                    // 1) Mirror host with exact path
-                    addUniqueUrl(list, replaceHostPrefix(normUrl, host, altHost));
+                    if (!activeUrl.equals(normUrl)) {
+                        addUniqueCandidate(list, activeUrl, null);
+                    }
+                    // Retry exact URL with RSSB Referer (in case WAF/hotlink filter requires it)
+                    addUniqueCandidate(list, activeUrl, rssbRef);
 
-                    // 2) RSSB Laravel double-slash path (/storage/questionpaper_item//file.pdf)
+                    // RSSB Laravel double-slash path used directly by rajcalendar.in (/storage/questionpaper_item//file.pdf)
                     if (path.contains("/storage/questionpaper_item/") && !path.contains("//")) {
                         String dbl = path.replace("/storage/questionpaper_item/", "/storage/questionpaper_item//");
-                        addUniqueUrl(list, proto + "://" + host + dbl);
+                        addUniqueCandidate(list, proto + "://" + activeHost + dbl, rssbRef);
                     }
                     if (path.contains("/storage/answerkey_item/") && !path.contains("//")) {
                         String dbl = path.replace("/storage/answerkey_item/", "/storage/answerkey_item//");
-                        addUniqueUrl(list, proto + "://" + host + dbl);
+                        addUniqueCandidate(list, proto + "://" + activeHost + dbl, rssbRef);
                     }
 
-                    // 3) Alternate official RSSB/RSMSSB folders if moved on server
+                    // Alternate official same-host RSSB folders only (fast, no DNS timeout!)
                     if (!fileName.isEmpty()) {
+                        addUniqueCandidate(list, proto + "://" + activeHost + "/Static/files/" + fileName, null);
+                        addUniqueCandidate(list, proto + "://" + activeHost + "/storage/files/" + fileName, rssbRef);
                         if (path.contains("/questionpaper_item/")) {
-                            addUniqueUrl(list, proto + "://" + host + "/storage/answerkey_item/" + fileName);
-                            addUniqueUrl(list, proto + "://" + host + "/storage/questionpaper/" + fileName);
+                            addUniqueCandidate(list, proto + "://" + activeHost + "/storage/answerkey_item/" + fileName, rssbRef);
+                            addUniqueCandidate(list, proto + "://" + activeHost + "/storage/questionpaper/" + fileName, rssbRef);
                         } else if (path.contains("/answerkey_item/")) {
-                            addUniqueUrl(list, proto + "://" + host + "/storage/questionpaper_item/" + fileName);
+                            addUniqueCandidate(list, proto + "://" + activeHost + "/storage/questionpaper_item/" + fileName, rssbRef);
+                            addUniqueCandidate(list, proto + "://" + activeHost + "/storage/answerkey/" + fileName, rssbRef);
                         }
-                        addUniqueUrl(list, proto + "://" + host + "/Static/files/" + fileName);
-                        addUniqueUrl(list, proto + "://" + altHost + "/Static/files/" + fileName);
                     }
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                addUniqueCandidate(list, normUrl, null);
+            }
             return list;
         }
 
@@ -980,12 +1007,31 @@ public class MainActivity extends BridgeActivity {
             return url.substring(0, idx + 3) + newHost + url.substring(idx + 3 + oldHost.length());
         }
 
-        private String friendlyError(Exception e, String host) {
+        private int extractHttpCode(Exception e) {
+            if (e == null || e.getMessage() == null) return 0;
+            String m = e.getMessage();
+            int idx = m.indexOf("HTTP ");
+            if (idx < 0) return 0;
+            StringBuilder digits = new StringBuilder();
+            for (int i = idx + 5; i < m.length() && i < idx + 8; i++) {
+                char c = m.charAt(i);
+                if (c >= '0' && c <= '9') digits.append(c);
+                else break;
+            }
+            try { return digits.length() == 3 ? Integer.parseInt(digits.toString()) : 0; }
+            catch (Exception ignored) { return 0; }
+        }
+
+        private String friendlyError(Exception e, String host, String fileName) {
             if (e == null) return "Server abhi busy hai. Retry karein.";
             String msg = e.getMessage() != null ? e.getMessage() : "";
             String low = msg.toLowerCase();
+            String fileHint = (fileName != null && !fileName.isEmpty()) ? " (" + fileName + ")" : "";
             if (low.contains("http 404")) {
-                return "Ye PDF official " + host + " server par abhi move/remove ho chuki hai (HTTP 404). In-App Browser ya official portal check karein.";
+                return "Ye PDF" + fileHint + " official " + host + " server par move ya remove ho chuki hai (HTTP 404). In-App Browser ya RSSB Official Portal check karein.";
+            }
+            if (low.contains("http 403")) {
+                return host + " ne direct PDF access block kiya (HTTP 403). Open in In-App Browser tap karein.";
             }
             if (e instanceof SSLHandshakeException || low.contains("certpath") || low.contains("trust anchor") || low.contains("ssl")) {
                 String caHint = "";
@@ -999,10 +1045,10 @@ public class MainActivity extends BridgeActivity {
                 return host + " SSL verify fail hua" + caHint + ". Retry karein ya updated APK install karein.";
             }
             if (e instanceof SocketTimeoutException || low.contains("failed to connect") || low.contains("timed out") || low.contains("timeout")) {
-                return host + " server abhi slow/unreachable hai (5G/network issue). Retry karein.";
+                return host + " server abhi slow/unreachable hai. Retry ya In-App Browser try karein.";
             }
             if (low.contains("unknownhost") || low.contains("unable to resolve host")) {
-                return "Internet connection check karein ya DNS error hai.";
+                return host + " resolve nahi ho paya. Internet/DNS check karein ya Retry karein.";
             }
             return msg.isEmpty() ? "PDF load nahi ho paya. Retry karein." : msg;
         }
@@ -1531,17 +1577,32 @@ public class MainActivity extends BridgeActivity {
                 @Override
                 public void run() {
                     File tmpFile = new File(storeDir, hash + ".pdf.tmp");
-                    List<String> candidates = buildCandidateUrls(normUrl);
+                    List<PdfCandidate> candidates = buildCandidateRequests(normUrl);
                     String primaryHost = "official server";
-                    try { primaryHost = new URL(normUrl).getHost(); } catch (Exception ignored) {}
+                    String primaryFile = "";
+                    try {
+                        URL pu = new URL(normUrl);
+                        primaryHost = pu.getHost();
+                        String pp = pu.getPath();
+                        int sl = pp.lastIndexOf('/');
+                        if (sl >= 0 && sl < pp.length() - 1) primaryFile = pp.substring(sl + 1);
+                    } catch (Exception ignored) {}
 
+                    Exception primaryErr = null;
+                    Exception httpErr = null;
                     Exception lastErr = null;
                     boolean success = false;
                     boolean wasCancelled = false;
 
                     for (int attemptIdx = 0; attemptIdx < candidates.size() && !success && !wasCancelled; attemptIdx++) {
-                        String startUrl = candidates.get(attemptIdx);
-                        int connectMs = attemptIdx == 0 ? 12000 : 18000;
+                        PdfCandidate cand = candidates.get(attemptIdx);
+                        String startUrl = cand.url;
+                        int connectMs = attemptIdx == 0 ? 10000 : 6000;
+                        int readMs = attemptIdx == 0 ? 25000 : 12000;
+                        if (attemptIdx > 0 && candidates.size() > 1) {
+                            int stepPct = Math.min(18, 2 + Math.round((attemptIdx * 16.0f) / candidates.size()));
+                            emitProgress(rawUrl, "progress", stepPct, 0, 0, null);
+                        }
                         HttpURLConnection conn = null;
                         try {
                             String currentUrl = startUrl;
@@ -1558,16 +1619,18 @@ public class MainActivity extends BridgeActivity {
                                 }
                                 conn.setInstanceFollowRedirects(false);
                                 conn.setConnectTimeout(connectMs);
-                                conn.setReadTimeout(35000);
+                                conn.setReadTimeout(readMs);
                                 conn.setRequestProperty("User-Agent", MOBILE_UA);
-                                conn.setRequestProperty("Accept", "application/pdf,application/octet-stream,*/*");
+                                conn.setRequestProperty("Accept", "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
                                 conn.setRequestProperty("Accept-Language", "en-IN,en;q=0.9");
-                                conn.setRequestProperty("Accept-Encoding", "identity");
-                                String refHost = u.getHost().toLowerCase();
-                                String referer = (refHost.contains("rssb") || refHost.contains("rsmssb"))
-                                    ? u.getProtocol() + "://" + u.getHost() + "/oldpapers"
-                                    : u.getProtocol() + "://" + u.getHost() + "/";
-                                conn.setRequestProperty("Referer", referer);
+                                conn.setRequestProperty("Accept-Encoding", "gzip, deflate");
+                                conn.setRequestProperty("Upgrade-Insecure-Requests", "1");
+                                conn.setRequestProperty("Sec-Fetch-Dest", "document");
+                                conn.setRequestProperty("Sec-Fetch-Mode", "navigate");
+                                conn.setRequestProperty("Sec-Fetch-Site", cand.referer != null ? "same-origin" : "none");
+                                if (cand.referer != null) {
+                                    conn.setRequestProperty("Referer", cand.referer);
+                                }
                                 status = conn.getResponseCode();
                                 if (status == HttpURLConnection.HTTP_MOVED_PERM ||
                                     status == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -1576,7 +1639,12 @@ public class MainActivity extends BridgeActivity {
                                     String loc = conn.getHeaderField("Location");
                                     conn.disconnect();
                                     if (loc == null || loc.isEmpty()) throw new Exception("Invalid redirect");
-                                    currentUrl = new URL(u, loc).toURI().toASCIIString();
+                                    String resolved = new URL(u, loc.trim().replace(" ", "%20")).toString();
+                                    try {
+                                        currentUrl = new URL(resolved).toURI().toASCIIString();
+                                    } catch (Exception ignored) {
+                                        currentUrl = resolved;
+                                    }
                                     continue;
                                 }
                                 break;
@@ -1662,6 +1730,11 @@ public class MainActivity extends BridgeActivity {
                             success = true;
                         } catch (Exception e) {
                             if (tmpFile.exists()) tmpFile.delete();
+                            if (attemptIdx == 0) primaryErr = e;
+                            int code = extractHttpCode(e);
+                            if (code == 403 || code == 404 || code >= 500) {
+                                if (httpErr == null || code == 403) httpErr = e;
+                            }
                             lastErr = e;
                             if ("Cancelled".equals(e.getMessage()) || cancelled.get()) {
                                 wasCancelled = true;
@@ -1675,7 +1748,11 @@ public class MainActivity extends BridgeActivity {
                     if (wasCancelled) {
                         emitProgress(rawUrl, "cancelled", 0, 0, 0, null);
                     } else if (!success) {
-                        emitProgress(rawUrl, "error", 0, 0, 0, friendlyError(lastErr, primaryHost));
+                        // Prefer primary host HTTP/SSL error over fallback timeout/DNS errors
+                        Exception reportErr = primaryErr != null && extractHttpCode(primaryErr) > 0
+                            ? primaryErr
+                            : (httpErr != null ? httpErr : (primaryErr != null ? primaryErr : lastErr));
+                        emitProgress(rawUrl, "error", 0, 0, 0, friendlyError(reportErr, primaryHost, primaryFile));
                     }
                 }
             });
