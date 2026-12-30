@@ -2,9 +2,9 @@ import {
   Bell,
   BellOff,
   BellRing,
-  Check,
+  Bookmark,
+  BookmarkCheck,
   CheckCircle2,
-  Download,
   Eye,
   RefreshCw,
   Trash2,
@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import type { PaperNotification, ViewerDocument } from '../../shared/types.ts';
-import { hasNativePdfEngine, isNativeAndroidApp } from '../lib/native.ts';
 
 interface AlertsDrawerProps {
   open: boolean;
@@ -31,7 +30,7 @@ interface AlertsDrawerProps {
   onSendTest: () => void;
   onSyncNow: () => void;
   onViewPdf: (doc: ViewerDocument) => void;
-  onDownloadInApp?: (doc: ViewerDocument) => void;
+  onToggleBookmark?: (doc: ViewerDocument) => void;
   onDismissAlert: (id: string) => void;
   onClearAllAlerts: () => void;
 }
@@ -50,7 +49,7 @@ interface SwipeableAlertCardProps {
   item: PaperNotification;
   savedUrls?: Set<string>;
   onViewPdf: (doc: ViewerDocument) => void;
-  onDownloadInApp?: (doc: ViewerDocument) => void;
+  onToggleBookmark?: (doc: ViewerDocument) => void;
   onDismiss: (id: string) => void;
 }
 
@@ -58,7 +57,7 @@ function SwipeableAlertCard({
   item,
   savedUrls,
   onViewPdf,
-  onDownloadInApp,
+  onToggleBookmark,
   onDismiss,
 }: SwipeableAlertCardProps) {
   const [offsetX, setOffsetX] = useState(0);
@@ -233,24 +232,19 @@ function SwipeableAlertCard({
             <Eye className="h-3 w-3" />
             <span>View PDF</span>
           </button>
-          {onDownloadInApp && (hasNativePdfEngine() || isNativeAndroidApp()) ? (
+          {onToggleBookmark && (
             <button
               type="button"
-              onClick={() => {
-                const docPayload: ViewerDocument = {
+              onClick={() =>
+                onToggleBookmark({
                   title: `${item.familyName} — ${item.paperLabel}`,
                   subtitle: `${item.year}`,
                   board: item.board,
                   docKind: item.docKind,
                   url: item.url,
                   paperCode: item.paperCode,
-                };
-                if (savedUrls?.has(item.url)) {
-                  onViewPdf(docPayload);
-                } else {
-                  onDownloadInApp(docPayload);
-                }
-              }}
+                })
+              }
               className={`inline-flex h-7 items-center gap-1 rounded px-2.5 text-[11px] font-medium ${
                 savedUrls?.has(item.url)
                   ? 'bg-[#1C5A3C] text-white'
@@ -259,26 +253,16 @@ function SwipeableAlertCard({
             >
               {savedUrls?.has(item.url) ? (
                 <>
-                  <Check className="h-3 w-3" />
+                  <BookmarkCheck className="h-3 w-3" />
                   <span>Saved</span>
                 </>
               ) : (
                 <>
-                  <Download className="h-3 w-3" />
-                  <span>Download</span>
+                  <Bookmark className="h-3 w-3" />
+                  <span>Bookmark</span>
                 </>
               )}
             </button>
-          ) : (
-            <a
-              href={item.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex h-7 items-center gap-1 rounded border border-[#C9C0B2] bg-white px-2.5 text-[11px] font-medium text-[#181C24] hover:border-[#181C24]"
-            >
-              <Download className="h-3 w-3" />
-              <span>Download</span>
-            </a>
           )}
         </div>
       </article>
@@ -303,7 +287,7 @@ export function AlertsDrawer({
   onSendTest,
   onSyncNow,
   onViewPdf,
-  onDownloadInApp,
+  onToggleBookmark,
   onDismissAlert,
   onClearAllAlerts,
 }: AlertsDrawerProps) {
@@ -440,7 +424,7 @@ export function AlertsDrawer({
                 item={item}
                 savedUrls={savedUrls}
                 onViewPdf={onViewPdf}
-                onDownloadInApp={onDownloadInApp}
+                onToggleBookmark={onToggleBookmark}
                 onDismiss={onDismissAlert}
               />
             ))

@@ -1,19 +1,15 @@
-import { Check, CheckCircle2, ChevronDown, Download, Eye, FileText, Loader2, Trash2 } from 'lucide-react';
+import { Bookmark, BookmarkCheck, CheckCircle2, ChevronDown, Eye, FileText } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
 import type { ExamGroup, PairedPaper, UploadDocKind, ViewerDocument } from '../../shared/types.ts';
-import { formatFileSize } from '../lib/api.ts';
-import { hasNativePdfEngine, isNativeAndroidApp } from '../lib/native.ts';
 
 interface ExamGroupCardProps {
   group: ExamGroup;
   expanded: boolean;
   index?: number;
   savedUrls?: Set<string>;
-  downloadingUrl?: string | null;
   onToggle: (examKey: string) => void;
   onViewPdf: (doc: ViewerDocument) => void;
-  onDownloadInApp?: (doc: ViewerDocument) => void;
-  onDeleteLocal: (id: string) => void;
+  onToggleBookmark?: (doc: ViewerDocument) => void;
 }
 
 const ORDINALS: Record<string, number> = {
@@ -139,11 +135,9 @@ const ExamGroupCardImpl = ({
   expanded,
   index = 0,
   savedUrls,
-  downloadingUrl,
   onToggle,
   onViewPdf,
-  onDownloadInApp,
-  onDeleteLocal,
+  onToggleBookmark,
 }: ExamGroupCardProps) => {
   const [selectedYear, setSelectedYear] = useState<number | 'ALL'>('ALL');
   const [selectedShift, setSelectedShift] = useState<string>('ALL');
@@ -205,7 +199,6 @@ const ExamGroupCardImpl = ({
 
   const renderPaperRow = (paper: PairedPaper) => {
     const isMatched = Boolean(paper.questionPaperUrl && paper.finalKeyUrl);
-    const isLocal = Boolean(paper.isLocalUpload && paper.localUploadId);
 
     const openDoc = (docKind: UploadDocKind, url: string) => {
       onViewPdf({
@@ -214,8 +207,6 @@ const ExamGroupCardImpl = ({
         board: paper.board,
         docKind,
         url,
-        isLocalUpload: isLocal,
-        localUploadId: paper.localUploadId,
         paperCode: paper.paperCode,
       });
     };
@@ -233,13 +224,9 @@ const ExamGroupCardImpl = ({
         board: paper.board,
         docKind,
         url,
-        isLocalUpload: isLocal,
-        localUploadId: paper.localUploadId,
         paperCode: paper.paperCode,
       };
-      const isSavedOffline = !isLocal && Boolean(savedUrls?.has(url));
-      const isDownloadingThis = !isLocal && downloadingUrl === url;
-      const useInAppDl = !isLocal && Boolean(onDownloadInApp) && (hasNativePdfEngine() || isNativeAndroidApp());
+      const isBookmarked = Boolean(savedUrls?.has(url));
 
       return (
         <div className="rp-press inline-flex overflow-hidden rounded-xl shadow-[0_1px_2px_rgba(5,26,75,0.08)]">
@@ -253,52 +240,27 @@ const ExamGroupCardImpl = ({
             <span>{label}</span>
             <Eye className="h-3 w-3 opacity-80 shrink-0" />
           </button>
-          {useInAppDl ? (
+          {onToggleBookmark && (
             <button
               type="button"
-              onClick={() => {
-                if (isSavedOffline) {
-                  openDoc(docKind, url);
-                } else {
-                  onDownloadInApp?.(docPayload);
-                }
-              }}
-              aria-label={isSavedOffline ? `Open saved ${label}` : `Download ${label} in app`}
-              title={isSavedOffline ? 'Saved offline — tap to open in app' : `Download ${label} inside RajPaper`}
+              onClick={() => onToggleBookmark(docPayload)}
+              aria-label={isBookmarked ? `Remove ${label} bookmark` : `Bookmark ${label} online`}
+              title={isBookmarked ? 'Saved online (0 MB) — tap to remove' : 'Bookmark online link (0 MB phone storage)'}
               className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
-                isSavedOffline
-                  ? 'border-white/25 bg-[#1C5A3C] text-white'
+                isBookmarked
+                  ? 'border-white/25 bg-[#D8B256] text-[#051A4B]'
                   : docKind === 'prov'
                     ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
                     : 'border-white/20 text-white hover:brightness-90 ' +
                       (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
               }`}
             >
-              {isDownloadingThis ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-              ) : isSavedOffline ? (
-                <Check className="h-3.5 w-3.5 shrink-0" />
+              {isBookmarked ? (
+                <BookmarkCheck className="h-3.5 w-3.5 shrink-0" />
               ) : (
-                <Download className="h-3.5 w-3.5 shrink-0" />
+                <Bookmark className="h-3.5 w-3.5 shrink-0" />
               )}
             </button>
-          ) : (
-            <a
-              href={isLocal ? `${url}?download=1` : url}
-              target={isLocal ? undefined : '_blank'}
-              rel={isLocal ? undefined : 'noopener noreferrer'}
-              download={isLocal ? true : undefined}
-              aria-label={`Download ${label}`}
-              title={`Download ${label} PDF`}
-              className={`inline-flex h-9 w-9 items-center justify-center border-l transition-colors ${
-                docKind === 'prov'
-                  ? 'border-[#C9C0B2] bg-white text-[#555E6B] hover:bg-[#F2EFE9] hover:text-[#181C24]'
-                  : 'border-white/20 text-white hover:brightness-90 ' +
-                    (docKind === 'final' ? 'bg-[#1C5A3C]' : isRpsc ? 'bg-[#051A4B]' : 'bg-[#9A4B26]')
-              }`}
-            >
-              <Download className="h-3.5 w-3.5 shrink-0" />
-            </a>
           )}
         </div>
       );
@@ -326,27 +288,14 @@ const ExamGroupCardImpl = ({
             </div>
             <p className="mt-0.5 font-mono text-[10px] text-[#6E7684] tabular-nums">
               {paper.date ? `${paper.date} · ` : ''}
-              {paper.sourceLabel === 'local_upload'
-                ? `Uploaded PDF${paper.sizeBytes ? ` · ${formatFileSize(paper.sizeBytes)}` : ''}`
-                : paper.sourceLabel === 'verified_mirror'
-                  ? 'Verified Master Paper Mirror'
-                  : `Official ${paper.board === 'RPSC' ? 'rpsc.rajasthan.gov.in' : 'rssb.rajasthan.gov.in'}`}
+              {paper.sourceLabel === 'verified_mirror'
+                ? 'Verified Master Paper Mirror'
+                : `Official ${paper.board === 'RPSC' ? 'rpsc.rajasthan.gov.in' : 'rssb.rajasthan.gov.in'}`}
             </p>
           </div>
-
-          {isLocal && paper.localUploadId && (
-            <button
-              type="button"
-              onClick={() => onDeleteLocal(paper.localUploadId!)}
-              aria-label="Delete uploaded PDF"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[#E3DDD3] bg-white text-[#6E7684] hover:text-[#9A4B26] shrink-0"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
 
-        {/* Master Paper + Prov/Model Key + Final Answer Key (tap to view in-app, icon to download; blank when not uploaded) */}
+        {/* Master Paper + Prov/Model Key + Final Answer Key (tap to stream online inside app, bookmark icon saves link only) */}
         <div className="flex flex-wrap items-center gap-1.5">
           {paper.questionPaperUrl &&
             renderDocAction('qp', paper.questionPaperUrl, 'Master Paper', `text-white ${accentBg}`, 'file')}

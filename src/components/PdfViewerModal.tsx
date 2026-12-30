@@ -1,6 +1,7 @@
 import {
+  Bookmark,
+  BookmarkCheck,
   Check,
-  CheckCircle2,
   Copy,
   Download,
   ExternalLink,
@@ -17,13 +18,12 @@ import type { ViewerDocument } from '../../shared/types.ts';
 import { formatFileSize } from '../lib/api.ts';
 import {
   cancelNativePdfDownload,
-  exportNativeSavedCopyAsync,
   getNativePdfInfo,
   getNativePdfPageUrl,
   hasNativePdfEngine,
-  hasOfflinePdf,
   isNativeAndroidApp,
   openInAppBrowser,
+  releaseNativeTempPdf,
   requestNativePdfPageDataUrl,
   startNativePdfDownload,
   subscribeNativeDownloadEvents,
@@ -32,8 +32,9 @@ import {
 
 interface PdfViewerModalProps {
   doc: ViewerDocument;
+  isBookmarked?: boolean;
   onClose: () => void;
-  onSavedChange?: () => void;
+  onToggleBookmark?: (doc: ViewerDocument) => void;
 }
 
 type ViewerStatus = 'loading' | 'native' | 'canvas' | 'direct' | 'error';
@@ -254,7 +255,12 @@ function NativePdfPage({
   );
 }
 
-export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalProps) {
+export function PdfViewerModal({
+  doc,
+  isBookmarked = false,
+  onClose,
+  onToggleBookmark,
+}: PdfViewerModalProps) {
   const isLocal = Boolean(doc.isLocalUpload && doc.localUploadId);
   const directUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf` : doc.url;
   const downloadUrl = isLocal ? `/api/files/${doc.localUploadId}/pdf?download=1` : doc.url;
@@ -269,7 +275,6 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
   const [dlPercent, setDlPercent] = useState<number>(0);
   const [dlLoaded, setDlLoaded] = useState<number>(0);
   const [dlTotal, setDlTotal] = useState<number>(0);
-  const [savedOffline, setSavedOffline] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -323,7 +328,16 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
     return m ? parseInt(m[1], 10) : 2026;
   }, [doc.subtitle]);
 
-  // ── PATH A: NATIVE ANDROID IN-APK PDF ENGINE (100% inside APK, offline vault + PdfRenderer) ──
+  // Auto-release volatile native temp cache when viewer closes or switches PDF
+  useEffect(() => {
+    return () => {
+      if (useNativeEngine) {
+        releaseNativeTempPdf(doc.url);
+      }
+    };
+  }, [useNativeEngine, doc.url]);
+
+  // ── PATH A: NATIVE ANDROID IN-APK ONLINE STREAMING ENGINE (volatile temp cache + PdfRenderer) ──
   useEffect(() => {
     if (!useNativeEngine) return;
     let cancelled = false;
@@ -338,19 +352,9 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
       }
       setNativeInfo(info);
       setPageCount(info.pageCount);
-      setSavedOffline(true);
       setErrorMsg(null);
       setStatus('native');
-      onSavedChange?.();
     };
-
-    // Instant 0ms offline open if already saved inside RajPaper.apk!
-    if (hasOfflinePdf(doc.url)) {
-      loadNativeInfo();
-      return () => {
-        cancelled = true;
-      };
-    }
 
     setStatus('loading');
     setErrorMsg(null);
@@ -368,12 +372,9 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
         setDlTotal(evt.total || 0);
       } else if (evt.status === 'done' || evt.status === 'exported') {
         setDlPercent(100);
-        if (evt.status === 'exported') {
-          showToast('Saved inside RajPaper + Downloads/RajPaper');
-        }
         loadNativeInfo();
       } else if (evt.status === 'cancelled') {
-        setErrorMsg('Download cancelled.');
+        setErrorMsg('PDF loading cancelled.');
         setStatus('error');
       } else if (evt.status === 'error') {
         setErrorMsg(evt.error || 'Official server did not respond. Please retry.');
@@ -405,7 +406,7 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
       cancelled = true;
       unsub();
     };
-  }, [useNativeEngine, doc.url, doc.title, doc.board, doc.docKind, doc.paperCode, parsedYear, attempt, onSavedChange]);
+  }, [useNativeEngine, doc.url, doc.title, doc.board, doc.docKind, doc.paperCode, parsedYear, attempt]);
 
   // ── PATH B: WEB BROWSER / LOCAL UPLOAD (pdfjs-dist canvas or instant direct card) ──────────
   useEffect(() => {
@@ -685,35 +686,10 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
     };
   }, [useNativeEngine, pdfBytes, zoom]);
 
-  const handleNativeSaveCopy = async () => {
-    if (!useNativeEngine) return;
-    if (hasOfflinePdf(doc.url)) {
-      showToast('Saving copy to Downloads/RajPaper…');
-      const res = await exportNativeSavedCopyAsync({
-        url: doc.url,
-        title: doc.title,
-        board: doc.board,
-        paperCode: doc.paperCode,
-      });
-      showToast(
-        res.ok
-          ? res.path
-            ? `Saved to ${res.path}`
-            : 'Saved to Downloads/RajPaper & inside app!'
-          : res.error || 'Downloads folder me save nahi ho paya.'
-      );
-      return;
-    }
-    startNativePdfDownload({
-      url: doc.url,
-      title: doc.title,
-      board: doc.board,
-      docKind: doc.docKind,
-      paperCode: doc.paperCode,
-      year: parsedYear,
-      savePublicCopy: true,
-    });
-    showToast('Downloading inside RajPaper…');
+  const handleBookmarkClick = () => {
+    if (!onToggleBookmark) return;
+    onToggleBookmark(doc);
+    showToast(isBookmarked ? 'Bookmark removed.' : 'Bookmarked online (0 MB phone storage).');
   };
 
   const handleCopyLink = async () => {
@@ -757,12 +733,6 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
             <h2 id="viewer-heading" className="truncate text-sm font-semibold text-[#181C24]">
               {doc.title}
             </h2>
-            {savedOffline && (
-              <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[#1C5A3C]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[#1C5A3C]">
-                <CheckCircle2 className="h-2.5 w-2.5" />
-                Saved
-              </span>
-            )}
           </div>
           <p className="truncate text-[11px] text-[#6E7684]">
             {doc.board} · {kindLabel}
@@ -793,28 +763,40 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
             </>
           )}
 
-          {useNativeEngine ? (
+          {onToggleBookmark ? (
             <button
               type="button"
-              onClick={handleNativeSaveCopy}
-              aria-label="Save PDF to Downloads"
-              className="rp-press inline-flex h-8 items-center gap-1 rounded-md bg-[#051A4B] px-2.5 text-[11.5px] font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap"
+              onClick={handleBookmarkClick}
+              aria-label={isBookmarked ? 'Remove bookmark' : 'Bookmark online'}
+              title={isBookmarked ? 'Bookmarked (0 MB phone storage)' : 'Bookmark online'}
+              className={`rp-press inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium whitespace-nowrap ${
+                isBookmarked
+                  ? 'bg-[#1C5A3C] text-white'
+                  : 'bg-[#051A4B] text-white hover:bg-[#0B2A70]'
+              }`}
             >
-              <Download className="h-3.5 w-3.5" />
-              <span className={isZoomable ? 'hidden sm:inline' : ''}>Save</span>
+              {isBookmarked ? (
+                <BookmarkCheck className="h-3.5 w-3.5" />
+              ) : (
+                <Bookmark className="h-3.5 w-3.5" />
+              )}
+              <span className={isZoomable ? 'hidden sm:inline' : ''}>
+                {isBookmarked ? 'Saved' : 'Bookmark'}
+              </span>
             </button>
           ) : (
+            !useNativeEngine &&
             status !== 'direct' && (
               <a
                 href={downloadUrl}
                 target={isLocal ? undefined : '_blank'}
                 rel={isLocal ? undefined : 'noopener noreferrer'}
                 download={isLocal ? true : undefined}
-                aria-label="Download PDF"
+                aria-label="Open PDF"
                 className="inline-flex h-8 items-center gap-1 rounded-md bg-[#051A4B] px-2.5 text-[11.5px] font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap"
               >
-                <Download className="h-3.5 w-3.5" />
-                <span className={isZoomable ? 'hidden sm:inline' : ''}>Download</span>
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span className={isZoomable ? 'hidden sm:inline' : ''}>Open</span>
               </a>
             )
           )}
@@ -852,7 +834,7 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
             <Loader2 className="h-9 w-9 animate-spin text-[#D8B256]" />
             <div className="w-full max-w-xs space-y-2">
               <p className="text-sm font-semibold">
-                {useNativeEngine ? 'Downloading inside RajPaper…' : 'Loading official PDF…'}
+                {useNativeEngine ? 'Streaming online inside RajPaper…' : 'Loading official PDF…'}
               </p>
               <p className="text-xs text-[#C9C0B2]">
                 {useNativeEngine
@@ -878,7 +860,7 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
               )}
               {useNativeEngine && (
                 <p className="text-[11px] text-[#9BA3B2]">
-                  Ek baar save hone ke baad ye PDF offline 0 second me khulegi.
+                  Temp cache PDF close karte hi auto-clear ho jata hai — phone storage nahi bharta.
                 </p>
               )}
             </div>
@@ -1001,7 +983,7 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
         {status === 'error' && (
           <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center text-white">
             <div className="max-w-sm space-y-2">
-              <p className="text-sm font-semibold">PDF direct download nahi ho paya</p>
+              <p className="text-sm font-semibold">PDF online open nahi ho paya</p>
               <p className="text-xs leading-relaxed text-[#D6CEC2]">
                 {errorMsg || 'Official website abhi slow ya unreachable hai. Retry ya In-App Browser try karein.'}
               </p>
@@ -1023,6 +1005,16 @@ export function PdfViewerModal({ doc, onClose, onSavedChange }: PdfViewerModalPr
                 <ExternalLink className="h-3.5 w-3.5" />
                 <span>Open in In-App Browser</span>
               </button>
+              {doc.board === 'RSSB' && (errorMsg || '').includes('404') && (
+                <button
+                  type="button"
+                  onClick={() => void openInAppBrowser('https://rssb.rajasthan.gov.in/oldpapers')}
+                  className="rp-press inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#D8B256]/60 bg-[#051A4B] px-4 text-xs font-semibold text-[#D8B256] hover:bg-[#0B2A70]"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>RSSB Official Portal</span>
+                </button>
+              )}
             </div>
             <button
               type="button"

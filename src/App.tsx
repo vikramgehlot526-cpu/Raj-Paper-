@@ -1,23 +1,22 @@
-import { Bell, CheckCircle2, FolderDown, RefreshCw, Search, Upload, X } from 'lucide-react';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { Bell, Bookmark, CheckCircle2, Menu, RefreshCw, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ArchiveResponse,
   BoardType,
   ExamGroup,
   PaperNotification,
-  UploadDocKind,
   ViewerDocument,
 } from '../shared/types.ts';
 import { AlertsDrawer } from './components/AlertsDrawer.tsx';
 import { AppSplashScreen } from './components/AppSplashScreen.tsx';
-import { DownloadsDrawer } from './components/DownloadsDrawer.tsx';
+import { DownloadsDrawer, type SavedBookmarkItem } from './components/DownloadsDrawer.tsx';
 import { ExamGroupCard } from './components/ExamGroupCard.tsx';
+import { MenuDrawer } from './components/MenuDrawer.tsx';
 import { MobileBottomNav, type NavTab } from './components/MobileBottomNav.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { PdfViewerModal } from './components/PdfViewerModal.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import {
-  deleteLocalPdf,
   fetchArchive,
   fetchNotifications,
   fetchVapidPublicKey,
@@ -25,7 +24,6 @@ import {
   subscribePush,
   syncArchive,
   unsubscribePush,
-  uploadLocalPdf,
 } from './lib/api.ts';
 import {
   isPushSupported,
@@ -33,19 +31,31 @@ import {
   urlBase64ToUint8Array,
 } from './lib/pwa.ts';
 import {
-  deleteOfflinePdf,
-  exportNativeSavedCopyAsync,
-  getOfflinePdfList,
   hasNativeLocalNotifications,
   hasNativePdfEngine,
   isNativeAndroidApp,
   requestNativeNotificationPermission,
   sendNativeLocalNotification,
-  startNativePdfDownload,
-  subscribeNativeDownloadEvents,
-  type NativeOfflinePdfItem,
 } from './lib/native.ts';
 import { getLastClientSyncAt } from './lib/liveClientSync.ts';
+
+const BOOKMARKS_KEY = 'rajpaper_bookmarks_v1';
+
+function loadSavedBookmarks(): SavedBookmarkItem[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BOOKMARKS_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (item): item is SavedBookmarkItem =>
+        Boolean(item) &&
+        typeof item.url === 'string' &&
+        typeof item.title === 'string' &&
+        (item.board === 'RPSC' || item.board === 'RSSB')
+    );
+  } catch {
+    return [];
+  }
+}
 
 type ViewMode = 'BOTH' | 'RPSC' | 'RSSB';
 
@@ -66,18 +76,22 @@ export default function App() {
   });
   const [viewerDoc, setViewerDoc] = useState<ViewerDocument | null>(null);
 
-  // In-APK offline saved PDFs vault
+  // Online Bookmarks state (0 MB phone storage — links only in localStorage)
   const [nativePdfEngine] = useState(() => hasNativePdfEngine());
+  const [showMenu, setShowMenu] = useState(false);
   const [showDownloads, setShowDownloads] = useState(false);
-  const [savedItems, setSavedItems] = useState<NativeOfflinePdfItem[]>(() =>
-    hasNativePdfEngine() ? getOfflinePdfList() : []
+  const [savedBookmarks, setSavedBookmarks] = useState<SavedBookmarkItem[]>(loadSavedBookmarks);
+  const savedUrlSet = useMemo(
+    () => new Set(savedBookmarks.map((i) => i.url)),
+    [savedBookmarks]
   );
-  const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
-  const savedUrlSet = useMemo(() => new Set(savedItems.map((i) => i.url)), [savedItems]);
 
-  const refreshSavedItems = useCallback(() => {
-    if (!hasNativePdfEngine()) return;
-    setSavedItems(getOfflinePdfList());
+  const persistBookmarks = useCallback((items: SavedBookmarkItem[]) => {
+    try {
+      localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore quota errors
+    }
   }, []);
 
   // Alerts & Web Push state
@@ -118,18 +132,6 @@ export default function App() {
   );
   const [pushBusy, setPushBusy] = useState(false);
   const [pushMessage, setPushMessage] = useState<string | null>(null);
-
-  // Upload modal state
-  const [showUpload, setShowUpload] = useState(false);
-  const [uBoard, setUBoard] = useState<BoardType>('RPSC');
-  const [uExam, setUExam] = useState('');
-  const [uLabel, setULabel] = useState('');
-  const [uCode, setUCode] = useState('');
-  const [uYear, setUYear] = useState('2026');
-  const [uKind, setUKind] = useState<UploadDocKind>('final');
-  const [uFile, setUFile] = useState<File | null>(null);
-  const [uError, setUError] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
 
   const loadArchive = useCallback(async () => {
     setError(null);
@@ -234,25 +236,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [loadArchive, loadAlerts]);
 
-  // Global native download progress + Android hardware back button + in-app link intercept
+  // Android hardware back button + in-app link intercept
   useEffect(() => {
-    const unsub = subscribeNativeDownloadEvents((evt) => {
-      if (evt.status === 'start' || evt.status === 'progress') {
-        setDownloadingUrl(evt.url);
-      } else if (evt.status === 'done' || evt.status === 'exported') {
-        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
-        refreshSavedItems();
-        if (evt.status === 'exported') {
-          setNotice('PDF saved inside RajPaper app + Downloads/RajPaper.');
-        }
-      } else if (evt.status === 'error') {
-        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
-        setNotice(evt.error || 'PDF download failed. Tap to retry inside app.');
-      } else if (evt.status === 'cancelled') {
-        setDownloadingUrl((cur) => (cur === evt.url ? null : cur));
-      }
-    });
-
     const w = window as unknown as {
       __rpHandleBack?: () => boolean;
       __rpTriggerInAppPdf?: (url: string) => void;
@@ -262,16 +247,16 @@ export default function App() {
         setViewerDoc(null);
         return true;
       }
+      if (showMenu) {
+        setShowMenu(false);
+        return true;
+      }
       if (showDownloads) {
         setShowDownloads(false);
         return true;
       }
       if (showAlerts) {
         setShowAlerts(false);
-        return true;
-      }
-      if (showUpload) {
-        setShowUpload(false);
         return true;
       }
       return false;
@@ -296,81 +281,68 @@ export default function App() {
         // Ignore invalid URL
       }
     };
+  }, [viewerDoc, showMenu, showDownloads, showAlerts]);
 
-    return () => {
-      unsub();
-    };
-  }, [viewerDoc, showDownloads, showAlerts, showUpload, refreshSavedItems]);
-
-  const handleDownloadInApp = useCallback(
+  const handleToggleBookmark = useCallback(
     (doc: ViewerDocument) => {
-      if (!hasNativePdfEngine()) {
-        setViewerDoc(doc);
-        return;
-      }
-      const yearMatch = (doc.subtitle || '').match(/\b(20\d{2})\b/);
-      const yr = yearMatch ? parseInt(yearMatch[1], 10) : 2026;
-      const res = startNativePdfDownload({
-        url: doc.url,
-        title: doc.title,
-        board: doc.board,
-        docKind: doc.docKind,
-        paperCode: doc.paperCode,
-        year: yr,
-        savePublicCopy: true,
+      setSavedBookmarks((prev) => {
+        const exists = prev.some((i) => i.url === doc.url);
+        let next: SavedBookmarkItem[];
+        if (exists) {
+          next = prev.filter((i) => i.url !== doc.url);
+          setNotice('Removed from Saved.');
+        } else {
+          const yearMatch = (doc.subtitle || '').match(/\b(20\d{2})\b/);
+          const item: SavedBookmarkItem = {
+            url: doc.url,
+            title: doc.title,
+            board: doc.board,
+            docKind: doc.docKind,
+            paperCode: doc.paperCode,
+            year: yearMatch ? parseInt(yearMatch[1], 10) : 2026,
+            savedAt: Date.now(),
+          };
+          next = [item, ...prev].slice(0, 200);
+          setNotice('Bookmarked online (0 MB phone storage).');
+        }
+        persistBookmarks(next);
+        return next;
       });
-      if (res === 'cached') {
-        setNotice('PDF already saved inside RajPaper & exported to Downloads/RajPaper.');
-        refreshSavedItems();
-      } else if (res === 'started') {
-        setDownloadingUrl(doc.url);
-        setNotice('Downloading PDF inside RajPaper…');
-      } else if (res === 'blocked') {
-        setNotice('Untrusted PDF URL blocked.');
-      }
     },
-    [refreshSavedItems]
+    [persistBookmarks]
   );
 
-  const handleDeleteOffline = useCallback(
+  const handleRemoveBookmark = useCallback(
     (url: string) => {
-      deleteOfflinePdf(url);
-      refreshSavedItems();
-      setNotice('Removed PDF from offline app storage.');
+      setSavedBookmarks((prev) => {
+        const next = prev.filter((i) => i.url !== url);
+        persistBookmarks(next);
+        return next;
+      });
+      setNotice('Bookmark removed.');
     },
-    [refreshSavedItems]
+    [persistBookmarks]
   );
 
-  const handleExportOfflineCopy = useCallback(async (item: NativeOfflinePdfItem) => {
-    const res = await exportNativeSavedCopyAsync({
-      url: item.url,
-      title: item.title,
-      board: item.board,
-      paperCode: item.paperCode,
-    });
-    setNotice(
-      res.ok
-        ? res.path
-          ? `Copy saved to ${res.path}`
-          : 'Copy saved to Phone Downloads/RajPaper!'
-        : res.error || 'Downloads folder me save nahi ho paya.'
-    );
-    return res;
-  }, []);
+  const handleClearBookmarks = useCallback(() => {
+    setSavedBookmarks([]);
+    persistBookmarks([]);
+    setNotice('All bookmarks cleared.');
+  }, [persistBookmarks]);
 
   useEffect(() => {
-    if (!viewerDoc && !showUpload && !showAlerts && !showDownloads) return;
+    if (!viewerDoc && !showMenu && !showAlerts && !showDownloads) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setViewerDoc(null);
-        setShowUpload(false);
+        setShowMenu(false);
         setShowAlerts(false);
         setShowDownloads(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [viewerDoc, showUpload, showAlerts, showDownloads]);
+  }, [viewerDoc, showMenu, showAlerts, showDownloads]);
 
   const handleOpenAlerts = () => {
     setShowAlerts(true);
@@ -530,52 +502,6 @@ export default function App() {
     }
   };
 
-  const handleUploadSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!uFile) {
-      setUError('Please pick a PDF file.');
-      return;
-    }
-    setUError(null);
-    setUploading(true);
-    try {
-      const created = await uploadLocalPdf({
-        board: uBoard,
-        examName: uExam,
-        paperLabel: uLabel,
-        paperCode: uCode,
-        year: parseInt(uYear, 10) || 2026,
-        docKind: uKind,
-        file: uFile,
-      });
-      setExpandedKeys((prev) => ({
-        ...prev,
-        [`${created.board}::${created.familyName}`]: true,
-      }));
-      setUExam('');
-      setULabel('');
-      setUCode('');
-      setUFile(null);
-      setShowUpload(false);
-      setNotice('PDF saved inside its exam group.');
-      await loadArchive();
-    } catch (err) {
-      setUError(err instanceof Error ? err.message : 'Upload failed.');
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleDeleteLocal = useCallback(async (id: string) => {
-    try {
-      await deleteLocalPdf(id);
-      setNotice('Uploaded PDF removed.');
-      await loadArchive();
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Could not delete.');
-    }
-  }, [loadArchive]);
-
   const toggleExam = useCallback((key: string) => {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
@@ -657,12 +583,10 @@ export default function App() {
                   group={group}
                   index={idx}
                   savedUrls={savedUrlSet}
-                  downloadingUrl={downloadingUrl}
                   expanded={isSearching ? true : Boolean(expandedKeys[group.examKey])}
                   onToggle={toggleExam}
                   onViewPdf={setViewerDoc}
-                  onDownloadInApp={nativePdfEngine ? handleDownloadInApp : undefined}
-                  onDeleteLocal={handleDeleteLocal}
+                  onToggleBookmark={handleToggleBookmark}
                 />
               ))}
               {!isSearching && groups.length > visibleLimits[board] && (
@@ -692,51 +616,72 @@ export default function App() {
 
       {/* Sticky Minimal Header */}
       <header className="sticky top-0 z-30 border-b border-[#E3DDD3] bg-[#F9F7F3] shadow-[0_1px_4px_rgba(5,26,75,0.04)]">
-        <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-3 px-4 sm:px-6">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setViewMode('BOTH');
-              setSearch('');
-              setPairedOnly(false);
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className="inline-flex items-center gap-2 font-display text-lg font-semibold tracking-tight text-[#181C24] whitespace-nowrap shrink-0"
-          >
-            <img
-              src="/brand-logo.png"
-              alt="RajPaper"
-              className="h-8 w-8 rounded-full object-contain shadow-xs shrink-0"
-            />
-            <span>RajPaper</span>
-          </a>
+        <div className="mx-auto flex h-14 max-w-[1280px] items-center justify-between gap-2 px-3 sm:px-6">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setNotice(null);
+                setShowAlerts(false);
+                setShowDownloads(false);
+                setShowMenu(true);
+              }}
+              aria-label="Open menu"
+              className="rp-press inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-[#181C24] hover:bg-[#F2EFE9]"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setNotice(null);
+                setViewMode('BOTH');
+                setSearch('');
+                setPairedOnly(false);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+              className="inline-flex items-center gap-2 font-display text-lg font-semibold tracking-tight text-[#181C24] whitespace-nowrap shrink-0"
+            >
+              <img
+                src="/brand-logo.png"
+                alt="RajPaper"
+                className="h-8 w-8 rounded-full object-contain shadow-xs shrink-0"
+              />
+              <span>RajPaper</span>
+            </a>
+          </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton />
             <button
               type="button"
               onClick={() => {
-                refreshSavedItems();
+                setNotice(null);
+                setShowMenu(false);
                 setShowAlerts(false);
-                setShowUpload(false);
                 setShowDownloads(true);
               }}
-              aria-label="Saved offline PDFs"
-              title="Saved & Offline PDFs"
+              aria-label="Saved online bookmarks"
+              title="Saved Papers (Online Bookmarks)"
               className="relative hidden md:inline-flex h-9 items-center gap-1.5 rounded-md border border-[#C9C0B2] bg-white px-2.5 text-xs font-medium text-[#181C24] hover:border-[#1C5A3C] hover:text-[#1C5A3C] shrink-0"
             >
-              <FolderDown className="h-3.5 w-3.5" />
+              <Bookmark className="h-3.5 w-3.5" />
               <span>Saved</span>
-              {savedItems.length > 0 && (
+              {savedBookmarks.length > 0 && (
                 <span className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#1C5A3C] px-1 text-[9px] font-bold text-white">
-                  {Math.min(99, savedItems.length)}
+                  {Math.min(99, savedBookmarks.length)}
                 </span>
               )}
             </button>
             <button
               type="button"
-              onClick={handleOpenAlerts}
+              onClick={() => {
+                setNotice(null);
+                setShowMenu(false);
+                setShowDownloads(false);
+                handleOpenAlerts();
+              }}
               aria-label="New paper alerts and push notifications"
               className="relative hidden md:inline-flex h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] shrink-0"
             >
@@ -749,34 +694,12 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => {
-                setUError(null);
-                setShowUpload(true);
-              }}
-              aria-label="Upload PDF"
-              className="inline-flex md:hidden h-9 w-9 items-center justify-center rounded-md border border-[#C9C0B2] bg-white text-[#051A4B] hover:border-[#051A4B] shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={handleSync}
               disabled={syncing}
               className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#C9C0B2] bg-white px-2.5 sm:px-3 text-xs font-medium text-[#181C24] hover:border-[#1B365D] hover:text-[#1B365D] disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
               <span>{syncing ? 'Syncing…' : 'Sync'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setUError(null);
-                setShowUpload(true);
-              }}
-              className="hidden md:inline-flex h-9 items-center gap-1.5 rounded-md bg-[#051A4B] px-3 text-xs font-medium text-white hover:bg-[#0B2A70] whitespace-nowrap shrink-0"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span>Upload</span>
             </button>
           </div>
         </div>
@@ -862,7 +785,10 @@ export default function App() {
                   type="button"
                   role="tab"
                   aria-selected={viewMode === tab.id}
-                  onClick={() => setViewMode(tab.id)}
+                  onClick={() => {
+                    setNotice(null);
+                    setViewMode(tab.id);
+                  }}
                   className={`rp-press h-9 rounded-lg px-3 text-xs font-medium whitespace-nowrap ${
                     viewMode === tab.id
                       ? 'bg-[#051A4B] text-white shadow-xs'
@@ -958,37 +884,53 @@ export default function App() {
             Every Master Paper, Model/Provisional Key, and Final Answer Key link points directly to
             its official <span className="font-mono">.pdf</span> file on{' '}
             <span className="font-mono">rpsc.rajasthan.gov.in</span> or{' '}
-            <span className="font-mono">rssb.rajasthan.gov.in</span> — paired strictly by exam
-            name, subject, and official paper code. Completely free with zero API quota limits.
+            <span className="font-mono">rssb.rajasthan.gov.in</span> — streamed online inside
+            RajPaper with auto-clearing temporary cache so phone storage stays clean.
           </p>
         </footer>
       </main>
 
-      {/* Unified In-App PDF Viewer (Native Android PdfRenderer inside APK + Web Fallback) */}
+      {/* Left Hamburger Menu Drawer */}
+      <MenuDrawer
+        open={showMenu}
+        isNativeEngine={nativePdfEngine}
+        savedCount={savedBookmarks.length}
+        alertsCount={visibleAlerts.length}
+        totalPdfs={counts.totalFiles}
+        onClose={() => setShowMenu(false)}
+        onOpenSaved={() => {
+          setShowMenu(false);
+          setShowAlerts(false);
+          setShowDownloads(true);
+        }}
+        onOpenAlerts={() => {
+          setShowMenu(false);
+          setShowDownloads(false);
+          handleOpenAlerts();
+        }}
+      />
+
+      {/* Unified In-App PDF Viewer (Online Streaming + Auto-Clear Temp Cache) */}
       {viewerDoc && (
         <PdfViewerModal
           doc={viewerDoc}
+          isBookmarked={savedUrlSet.has(viewerDoc.url)}
           onClose={() => setViewerDoc(null)}
-          onSavedChange={refreshSavedItems}
+          onToggleBookmark={handleToggleBookmark}
         />
       )}
 
-      {/* Saved / Offline PDFs Library Drawer (everything stays inside RajPaper.apk) */}
+      {/* Saved Papers Drawer (Online Bookmarks — 0 MB Phone Storage) */}
       <DownloadsDrawer
         open={showDownloads}
-        isNativeEngine={nativePdfEngine}
-        items={savedItems}
+        items={savedBookmarks}
         onClose={() => setShowDownloads(false)}
         onViewPdf={(doc) => {
           setShowDownloads(false);
           setViewerDoc(doc);
         }}
-        onExportCopy={handleExportOfflineCopy}
-        onDelete={handleDeleteOffline}
-        onOpenUpload={() => {
-          setUError(null);
-          setShowUpload(true);
-        }}
+        onRemoveBookmark={handleRemoveBookmark}
+        onClearAll={handleClearBookmarks}
       />
 
       {/* Alerts & Web Push Notifications Drawer */}
@@ -1012,7 +954,7 @@ export default function App() {
           setShowAlerts(false);
           setViewerDoc(doc);
         }}
-        onDownloadInApp={nativePdfEngine ? handleDownloadInApp : undefined}
+        onToggleBookmark={handleToggleBookmark}
         onDismissAlert={handleDismissAlert}
         onClearAllAlerts={handleClearAllAlerts}
       />
@@ -1024,190 +966,30 @@ export default function App() {
           (showAlerts ? 'ALERTS' : showDownloads ? 'SAVED' : viewMode) as NavTab
         }
         unreadAlerts={Math.max(0, visibleAlerts.length - seenAlertsCount)}
-        savedCount={savedItems.length}
+        savedCount={savedBookmarks.length}
         rpscCount={counts.rpscExams}
         rssbCount={counts.rssbExams}
         onSelectView={(mode) => {
+          setNotice(null);
+          setShowMenu(false);
           setShowAlerts(false);
           setShowDownloads(false);
-          setShowUpload(false);
           setViewMode(mode);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
         onOpenSaved={() => {
-          refreshSavedItems();
+          setNotice(null);
+          setShowMenu(false);
           setShowAlerts(false);
-          setShowUpload(false);
           setShowDownloads(true);
         }}
         onOpenAlerts={() => {
+          setNotice(null);
+          setShowMenu(false);
           setShowDownloads(false);
-          setShowUpload(false);
           handleOpenAlerts();
         }}
       />
-
-      {/* Optional Upload Modal */}
-      {showUpload && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-[#181C24]/45 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="upload-heading"
-          onClick={() => setShowUpload(false)}
-        >
-          <form
-            onSubmit={handleUploadSubmit}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-lg border border-[#E3DDD3] bg-white p-5 sm:p-6"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <h2 id="upload-heading" className="font-display text-xl font-medium text-[#181C24]">
-                Upload PDF to Section
-              </h2>
-              <button
-                type="button"
-                onClick={() => setShowUpload(false)}
-                aria-label="Close"
-                className="flex h-9 w-9 items-center justify-center rounded-md text-[#555E6B] hover:bg-[#F2EFE9]"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="mt-4 space-y-3 text-sm">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="u-board" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                    Board Section
-                  </label>
-                  <select
-                    id="u-board"
-                    value={uBoard}
-                    onChange={(e) => setUBoard(e.target.value as BoardType)}
-                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
-                  >
-                    <option value="RPSC">RPSC</option>
-                    <option value="RSSB">RSSB</option>
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="u-year" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                    Year
-                  </label>
-                  <input
-                    id="u-year"
-                    type="number"
-                    min={2000}
-                    max={2030}
-                    value={uYear}
-                    onChange={(e) => setUYear(e.target.value)}
-                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="u-exam" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                  Exam Name
-                </label>
-                <input
-                  id="u-exam"
-                  type="text"
-                  required
-                  value={uExam}
-                  onChange={(e) => setUExam(e.target.value)}
-                  placeholder="e.g. CET Senior Secondary Level 2026"
-                  className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <label htmlFor="u-label" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                    Paper / Subject
-                  </label>
-                  <input
-                    id="u-label"
-                    type="text"
-                    required
-                    value={uLabel}
-                    onChange={(e) => setULabel(e.target.value)}
-                    placeholder="e.g. First Shift Set 1"
-                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="u-code" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                    Code
-                  </label>
-                  <input
-                    id="u-code"
-                    type="text"
-                    value={uCode}
-                    onChange={(e) => setUCode(e.target.value)}
-                    placeholder="D347"
-                    className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 font-mono text-sm uppercase"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="u-kind" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                  Document Type
-                </label>
-                <select
-                  id="u-kind"
-                  value={uKind}
-                  onChange={(e) => setUKind(e.target.value as UploadDocKind)}
-                  className="h-10 w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 text-sm"
-                >
-                  <option value="qp">Master Question Paper</option>
-                  <option value="prov">Provisional / Model Key</option>
-                  <option value="final">Final Answer Key</option>
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="u-file" className="mb-1 block text-xs font-medium text-[#555E6B]">
-                  PDF File (max 20 MB)
-                </label>
-                <input
-                  id="u-file"
-                  type="file"
-                  required
-                  accept="application/pdf,.pdf"
-                  onChange={(e) => setUFile(e.target.files?.[0] ?? null)}
-                  className="block w-full rounded-md border border-[#C9C0B2] bg-[#F9F7F3] px-3 py-2 text-xs text-[#555E6B] file:mr-3 file:rounded file:border-0 file:bg-[#1B365D] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-white"
-                />
-              </div>
-
-              {uError && (
-                <p className="rounded-md border border-[#9A4B26]/30 bg-[#9A4B26]/5 px-3 py-2 text-xs text-[#9A4B26]">
-                  {uError}
-                </p>
-              )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowUpload(false)}
-                  className="h-10 rounded-md border border-[#C9C0B2] px-4 text-xs font-medium text-[#181C24]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={uploading}
-                  className="h-10 rounded-md bg-[#1B365D] px-4 text-xs font-medium text-white hover:bg-[#142947] disabled:opacity-60"
-                >
-                  {uploading ? 'Uploading…' : 'Save PDF'}
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
-      )}
     </div>
   );
 }

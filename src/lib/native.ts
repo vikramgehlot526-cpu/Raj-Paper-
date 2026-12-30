@@ -264,6 +264,9 @@ interface RajPaperNativeBridge {
   ) => void;
   deleteOffline?: (url: string) => boolean;
   cancelDownload?: (url: string) => void;
+  releaseTempPdf?: (url: string) => void;
+  getTempCacheBytes?: () => number;
+  clearTempCache?: () => void;
   requestPageDataUrl?: (url: string, pageIdx: number, widthPx: number, reqId: string) => void;
 }
 
@@ -526,6 +529,31 @@ function ensureGlobalPageHook(): void {
         entry.reject(new Error(evt.error || 'Page render failed'));
       }
     };
+  }
+}
+
+export function releaseNativeTempPdf(url: string): void {
+  try {
+    getNativePdfBridge()?.releaseTempPdf?.(url);
+  } catch {
+    // Ignore
+  }
+}
+
+export function getNativeTempCacheBytes(): number {
+  try {
+    const val = getNativePdfBridge()?.getTempCacheBytes?.();
+    return typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function clearNativeTempCache(): void {
+  try {
+    getNativePdfBridge()?.clearTempCache?.();
+  } catch {
+    // Ignore
   }
 }
 

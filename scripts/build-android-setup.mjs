@@ -597,15 +597,27 @@ public class MainActivity extends BridgeActivity {
         private ParcelFileDescriptor currentFd = null;
         private PdfRenderer currentRenderer = null;
 
+        private static final long MAX_TEMP_CACHE_BYTES = 24L * 1024L * 1024L;
+        private static final int MAX_TEMP_FILES = 2;
+
         RajPaperPdfEngine(Context context, WebView webView) {
             this.context = context;
             this.webView = webView;
-            this.storeDir = new File(context.getFilesDir(), "rajpaper_pdfs");
+            // Remove legacy permanent storage folder from older APK versions so phone storage is freed immediately
+            try {
+                File legacyDir = new File(context.getFilesDir(), "rajpaper_pdfs");
+                if (legacyDir.exists()) {
+                    deleteDirRecursive(legacyDir);
+                }
+            } catch (Exception ignored) {}
+
+            // Use volatile app cacheDir only — never fills permanent Android/phone storage
+            this.storeDir = new File(context.getCacheDir(), "rajpaper_temp_pdf");
             if (!this.storeDir.exists()) {
                 this.storeDir.mkdirs();
             }
             this.indexFile = new File(this.storeDir, "index.json");
-            // 12 MB LRU rendered-page cache so scrolling back & forth is 0ms instant
+            // 12 MB LRU in-memory rendered-page cache so scrolling back & forth is 0ms instant
             this.pageCache = new LruCache<String, byte[]>(12 * 1024 * 1024) {
                 @Override
                 protected int sizeOf(String key, byte[] value) {
@@ -613,6 +625,60 @@ public class MainActivity extends BridgeActivity {
                 }
             };
             this.aiaSocketFactory = buildAiaSocketFactory();
+            pruneTempCache(null);
+        }
+
+        private void deleteDirRecursive(File target) {
+            if (target == null || !target.exists()) return;
+            if (target.isDirectory()) {
+                File[] children = target.listFiles();
+                if (children != null) {
+                    for (File child : children) {
+                        deleteDirRecursive(child);
+                    }
+                }
+            }
+            target.delete();
+        }
+
+        private void pruneTempCache(String keepHash) {
+            try {
+                File[] files = storeDir.listFiles();
+                if (files == null) return;
+                List<File> pdfs = new ArrayList<>();
+                for (File f : files) {
+                    String name = f.getName();
+                    if (name.endsWith(".pdf.tmp") && (System.currentTimeMillis() - f.lastModified() > 120000L)) {
+                        f.delete();
+                    } else if (name.endsWith(".pdf")) {
+                        pdfs.add(f);
+                    }
+                }
+                // Sort oldest first so we evict oldest temp PDFs first
+                java.util.Collections.sort(pdfs, new java.util.Comparator<File>() {
+                    @Override
+                    public int compare(File a, File b) {
+                        return Long.compare(a.lastModified(), b.lastModified());
+                    }
+                });
+                long total = 0;
+                for (File f : pdfs) total += f.length();
+                int count = pdfs.size();
+                for (File f : pdfs) {
+                    if (count <= MAX_TEMP_FILES && total <= MAX_TEMP_CACHE_BYTES) break;
+                    String fn = f.getName();
+                    if (keepHash != null && fn.equals(keepHash + ".pdf")) continue;
+                    String fHash = fn.endsWith(".pdf") ? fn.substring(0, fn.length() - 4) : fn;
+                    synchronized (pdfLock) {
+                        if (fHash.equals(currentHash)) continue;
+                    }
+                    long sz = f.length();
+                    if (f.delete()) {
+                        total -= sz;
+                        count--;
+                    }
+                }
+            } catch (Exception ignored) {}
         }
 
         private static final String[] BUNDLED_RAW_CERTS = new String[] {
@@ -855,16 +921,54 @@ public class MainActivity extends BridgeActivity {
             return collected;
         }
 
+        private void addUniqueUrl(List<String> list, String candidate) {
+            if (candidate == null || candidate.isEmpty()) return;
+            if (!list.contains(candidate)) list.add(candidate);
+        }
+
         private List<String> buildCandidateUrls(String normUrl) {
             List<String> list = new ArrayList<>();
-            list.add(normUrl);
+            addUniqueUrl(list, normUrl);
             try {
                 URL u = new URL(normUrl);
                 String host = u.getHost().toLowerCase();
-                if ("rssb.rajasthan.gov.in".equals(host)) {
-                    list.add(replaceHostPrefix(normUrl, host, "rsmssb.rajasthan.gov.in"));
-                } else if ("rsmssb.rajasthan.gov.in".equals(host)) {
-                    list.add(replaceHostPrefix(normUrl, host, "rssb.rajasthan.gov.in"));
+                String path = u.getPath();
+                String proto = u.getProtocol();
+                String fileName = "";
+                int lastSlash = path.lastIndexOf('/');
+                if (lastSlash >= 0 && lastSlash < path.length() - 1) {
+                    fileName = path.substring(lastSlash + 1);
+                }
+
+                if ("rssb.rajasthan.gov.in".equals(host) || "rsmssb.rajasthan.gov.in".equals(host)) {
+                    String altHost = "rssb.rajasthan.gov.in".equals(host)
+                        ? "rsmssb.rajasthan.gov.in"
+                        : "rssb.rajasthan.gov.in";
+
+                    // 1) Mirror host with exact path
+                    addUniqueUrl(list, replaceHostPrefix(normUrl, host, altHost));
+
+                    // 2) RSSB Laravel double-slash path (/storage/questionpaper_item//file.pdf)
+                    if (path.contains("/storage/questionpaper_item/") && !path.contains("//")) {
+                        String dbl = path.replace("/storage/questionpaper_item/", "/storage/questionpaper_item//");
+                        addUniqueUrl(list, proto + "://" + host + dbl);
+                    }
+                    if (path.contains("/storage/answerkey_item/") && !path.contains("//")) {
+                        String dbl = path.replace("/storage/answerkey_item/", "/storage/answerkey_item//");
+                        addUniqueUrl(list, proto + "://" + host + dbl);
+                    }
+
+                    // 3) Alternate official RSSB/RSMSSB folders if moved on server
+                    if (!fileName.isEmpty()) {
+                        if (path.contains("/questionpaper_item/")) {
+                            addUniqueUrl(list, proto + "://" + host + "/storage/answerkey_item/" + fileName);
+                            addUniqueUrl(list, proto + "://" + host + "/storage/questionpaper/" + fileName);
+                        } else if (path.contains("/answerkey_item/")) {
+                            addUniqueUrl(list, proto + "://" + host + "/storage/questionpaper_item/" + fileName);
+                        }
+                        addUniqueUrl(list, proto + "://" + host + "/Static/files/" + fileName);
+                        addUniqueUrl(list, proto + "://" + altHost + "/Static/files/" + fileName);
+                    }
                 }
             } catch (Exception ignored) {}
             return list;
@@ -880,6 +984,9 @@ public class MainActivity extends BridgeActivity {
             if (e == null) return "Server abhi busy hai. Retry karein.";
             String msg = e.getMessage() != null ? e.getMessage() : "";
             String low = msg.toLowerCase();
+            if (low.contains("http 404")) {
+                return "Ye PDF official " + host + " server par abhi move/remove ho chuki hai (HTTP 404). In-App Browser ya official portal check karein.";
+            }
             if (e instanceof SSLHandshakeException || low.contains("certpath") || low.contains("trust anchor") || low.contains("ssl")) {
                 String caHint = "";
                 int caIdx = msg.indexOf("CA: ");
@@ -1314,6 +1421,64 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public void releaseTempPdf(String url) {
+            if (url == null || url.isEmpty()) return;
+            String hash = sha256(normalizeUrl(url));
+            synchronized (pdfLock) {
+                if (hash.equals(currentHash)) {
+                    closeRendererLocked();
+                }
+            }
+            Map<String, byte[]> snapshot = pageCache.snapshot();
+            for (String k : snapshot.keySet()) {
+                if (k.startsWith(hash + "_")) pageCache.remove(k);
+            }
+            File f = new File(storeDir, hash + ".pdf");
+            if (f.exists()) f.delete();
+            File tmp = new File(storeDir, hash + ".pdf.tmp");
+            if (tmp.exists()) tmp.delete();
+            synchronized (indexLock) {
+                JSONObject idx = readIndexLocked();
+                idx.remove(hash);
+                writeIndexLocked(idx);
+            }
+        }
+
+        @JavascriptInterface
+        public long getTempCacheBytes() {
+            long total = 0;
+            try {
+                File[] files = storeDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.isFile()) total += f.length();
+                    }
+                }
+            } catch (Exception ignored) {}
+            return total;
+        }
+
+        @JavascriptInterface
+        public void clearTempCache() {
+            synchronized (pdfLock) {
+                closeRendererLocked();
+            }
+            pageCache.evictAll();
+            try {
+                File[] files = storeDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        f.delete();
+                    }
+                }
+            } catch (Exception ignored) {}
+            try {
+                File legacyDir = new File(context.getFilesDir(), "rajpaper_pdfs");
+                if (legacyDir.exists()) deleteDirRecursive(legacyDir);
+            } catch (Exception ignored) {}
+        }
+
+        @JavascriptInterface
         public void cancelDownload(String url) {
             String hash = sha256(normalizeUrl(url));
             AtomicBoolean flag = activeDownloads.get(hash);
@@ -1398,7 +1563,11 @@ public class MainActivity extends BridgeActivity {
                                 conn.setRequestProperty("Accept", "application/pdf,application/octet-stream,*/*");
                                 conn.setRequestProperty("Accept-Language", "en-IN,en;q=0.9");
                                 conn.setRequestProperty("Accept-Encoding", "identity");
-                                conn.setRequestProperty("Referer", u.getProtocol() + "://" + u.getHost() + "/");
+                                String refHost = u.getHost().toLowerCase();
+                                String referer = (refHost.contains("rssb") || refHost.contains("rsmssb"))
+                                    ? u.getProtocol() + "://" + u.getHost() + "/oldpapers"
+                                    : u.getProtocol() + "://" + u.getHost() + "/";
+                                conn.setRequestProperty("Referer", referer);
                                 status = conn.getResponseCode();
                                 if (status == HttpURLConnection.HTTP_MOVED_PERM ||
                                     status == HttpURLConnection.HTTP_MOVED_TEMP ||
@@ -1484,17 +1653,12 @@ public class MainActivity extends BridgeActivity {
 
                             if (destFile.exists()) destFile.delete();
                             if (!tmpFile.renameTo(destFile)) {
-                                throw new Exception("Could not save PDF inside app storage");
+                                throw new Exception("Could not cache PDF for streaming");
                             }
+                            pruneTempCache(hash);
 
                             int pages = inspectPageCount(destFile, hash);
-                            saveMeta(rawUrl, hash, title, board, docKind, paperCode, year, destFile.length(), pages);
-
-                            boolean exported = false;
-                            if (savePublicCopy) {
-                                exported = exportToPublicDownloads(destFile, sanitizeFileName(title, board, paperCode));
-                            }
-                            emitProgress(rawUrl, exported ? "exported" : "done", 100, destFile.length(), destFile.length(), null);
+                            emitProgress(rawUrl, "done", 100, destFile.length(), destFile.length(), null);
                             success = true;
                         } catch (Exception e) {
                             if (tmpFile.exists()) tmpFile.delete();
