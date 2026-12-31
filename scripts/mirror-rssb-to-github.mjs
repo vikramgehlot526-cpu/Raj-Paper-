@@ -1,6 +1,9 @@
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import os from 'os';
 import path from 'path';
+import tls from 'tls';
 
 /**
  * Mirrors RSSB PDFs from official rssb.rajasthan.gov.in into the GitHub Release
@@ -28,6 +31,22 @@ const SNAPSHOT_PATH = path.resolve(process.cwd(), 'public', 'archive-snapshot.js
 
 const MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+
+// Build verified HTTPS agent with system roots + official DigiCert G5 / RapidSSL G5 CA certs
+const extraCerts = [];
+for (const certFile of [
+  'digicert_tls_rsa4096_root_g5.pem',
+  'rapidssl_g5_tls_rsa4096_sha384_2022_ca1.pem',
+]) {
+  const certPath = path.resolve(process.cwd(), 'scripts', 'certs', certFile);
+  if (fs.existsSync(certPath)) {
+    extraCerts.push(fs.readFileSync(certPath, 'utf8'));
+  }
+}
+const rssbHttpsAgent = new https.Agent({
+  ca: [...tls.rootCertificates, ...extraCerts],
+  keepAlive: true,
+});
 
 function parseArgValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -185,43 +204,96 @@ function isValidPdf(buf) {
   return head.includes('%PDF-');
 }
 
+function fetchBufferVerified(urlStr, referer, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch (err) {
+      return reject(Object.assign(err, { isNetworkError: true }));
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const headers = {
+      'User-Agent': MOBILE_UA,
+      Accept: 'application/pdf,text/html,application/xhtml+xml,*/*;q=0.8',
+      'Accept-Language': 'en-IN,en;q=0.9',
+    };
+    if (referer) headers.Referer = referer;
+
+    const req = lib.request(
+      parsed,
+      {
+        method: 'GET',
+        headers,
+        agent: isHttps ? rssbHttpsAgent : undefined,
+        timeout: 15000,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (
+          (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+          res.headers.location &&
+          redirectsLeft > 0
+        ) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          return resolve(fetchBufferVerified(nextUrl, referer, redirectsLeft - 1));
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          return resolve({ ok: false, status, reason: `HTTP ${status}`, isNetworkError: false });
+        }
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({ ok: true, status, buf: Buffer.concat(chunks) });
+        });
+        res.on('error', (err) => {
+          reject(Object.assign(err, { isNetworkError: true }));
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', isNetworkError: true }));
+    });
+    req.on('error', (err) => {
+      reject(Object.assign(err, { isNetworkError: true }));
+    });
+    req.end();
+  });
+}
+
 async function downloadPdf(target) {
   const candidates = buildCandidates(target.url, target.fileName);
   let lastReason = 'unknown';
+  let networkFailed = false;
 
   for (const cand of candidates) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
     try {
-      const headers = {
-        'User-Agent': MOBILE_UA,
-        Accept: 'application/pdf,text/html,application/xhtml+xml,*/*;q=0.8',
-        'Accept-Language': 'en-IN,en;q=0.9',
-      };
-      if (cand.referer) headers.Referer = cand.referer;
-
-      const res = await fetch(cand.url, { headers, redirect: 'follow', signal: controller.signal });
+      const res = await fetchBufferVerified(cand.url, cand.referer);
       if (!res.ok) {
-        lastReason = `HTTP ${res.status}`;
+        lastReason = res.reason;
         if (res.status !== 404 && res.status !== 403) break;
         continue;
       }
-      const arrBuf = await res.arrayBuffer();
-      const buf = Buffer.from(arrBuf);
-      if (!isValidPdf(buf)) {
+      if (!isValidPdf(res.buf)) {
         lastReason = 'not-a-pdf';
         continue;
       }
-      return { ok: true, buf, source: cand.url };
+      return { ok: true, buf: res.buf, source: cand.url, networkFailed: false };
     } catch (err) {
-      lastReason = err?.name === 'AbortError' ? 'timeout' : err?.message || 'network-error';
-      if (lastReason === 'timeout') break;
-    } finally {
-      clearTimeout(timer);
+      const code = err?.cause?.code || err?.code || '';
+      const msg = err?.message || 'network-error';
+      lastReason = code ? `${code}: ${msg}` : msg;
+      networkFailed = true;
+      // Stop trying alternate paths on the exact same unreachable/TLS-failing host
+      break;
     }
   }
 
-  return { ok: false, reason: lastReason };
+  return { ok: false, reason: lastReason, networkFailed };
 }
 
 async function uploadAsset(uploadUrlTemplate, fileName, buf) {
@@ -266,7 +338,11 @@ async function main() {
 
   let uploaded = 0;
   let failed = 0;
+  let consecutiveNetFails = 0;
+  let abortedForNetwork = false;
   const failures = [];
+
+  console.log(`Loaded ${extraCerts.length} verified DigiCert/RapidSSL G5 CA cert(s) for RSSB TLS.`);
 
   for (let i = 0; i < queue.length; i++) {
     const target = queue[i];
@@ -276,9 +352,29 @@ async function main() {
       failed++;
       failures.push(`${target.fileName} (${dl.reason})`);
       console.log(`${prefix} -> SKIP (${dl.reason})`);
+      if (dl.networkFailed) {
+        consecutiveNetFails++;
+        if (consecutiveNetFails >= 8) {
+          abortedForNetwork = true;
+          console.error('');
+          console.error(
+            `STOPPED EARLY: ${consecutiveNetFails} consecutive network/TLS failures reaching rssb.rajasthan.gov.in (${dl.reason}).`
+          );
+          console.error(
+            'If running on GitHub Actions (foreign IP), rssb.rajasthan.gov.in may be blocking/dropping non-India traffic.'
+          );
+          console.error(
+            'Run locally from India (PC or Termux): GITHUB_TOKEN=ghp_xxx node scripts/mirror-rssb-to-github.mjs'
+          );
+          break;
+        }
+      } else {
+        consecutiveNetFails = 0;
+      }
       continue;
     }
 
+    consecutiveNetFails = 0;
     try {
       await uploadAsset(release.upload_url, target.fileName, dl.buf);
       uploaded++;
@@ -298,6 +394,9 @@ async function main() {
   console.log(`Failed / 404:     ${failed}`);
   if (failures.length > 0) {
     console.log(`Sample failures:  ${failures.slice(0, 12).join(', ')}`);
+  }
+  if (abortedForNetwork && uploaded === 0) {
+    process.exitCode = 1;
   }
 }
 
