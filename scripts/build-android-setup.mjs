@@ -967,7 +967,7 @@ public class MainActivity extends BridgeActivity {
 
                 // For RSSB: check fast 24x7 GitHub Releases CDN mirror FIRST (works even if RSSB server is down!)
                 // If not yet uploaded, GitHub replies 404 in ~150ms and seamlessly falls back to official server.
-                if (isRssb && !fileName.isEmpty() && fileName.matches("^[a-zA-Z0-9._-]+\\.pdf$") &&
+                if (isRssb && !fileName.isEmpty() && fileName.matches("^[a-zA-Z0-9._-]+\\\\.pdf$") &&
                     MIRROR_REPO != null && !MIRROR_REPO.isEmpty() && !MIRROR_REPO.contains("__")) {
                     String mirrorUrl = "https://github.com/" + MIRROR_REPO + "/releases/download/" + RSSB_MIRROR_TAG + "/" + fileName;
                     addUniqueCandidate(list, mirrorUrl, null, true);
