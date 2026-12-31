@@ -839,8 +839,10 @@ export function PdfViewerModal({
               <p className="text-xs text-[#C9C0B2]">
                 {useNativeEngine
                   ? dlLoaded > 0
-                    ? `${formatFileSize(dlLoaded)}${dlTotal > 0 ? ` / ${formatFileSize(dlTotal)}` : ''} · ${sourceHost}`
-                    : `Connecting to ${sourceHost}`
+                    ? `${formatFileSize(dlLoaded)}${dlTotal > 0 ? ` / ${formatFileSize(dlTotal)}` : ''} · ${doc.board === 'RSSB' ? 'Cloud Mirror / RSSB' : sourceHost}`
+                    : doc.board === 'RSSB'
+                      ? 'Checking Cloud Mirror / rssb.rajasthan.gov.in'
+                      : `Connecting to ${sourceHost}`
                   : `Fetching directly from ${sourceHost}`}
               </p>
               {useNativeEngine && (
