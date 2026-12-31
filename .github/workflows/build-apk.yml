@@ -83,20 +83,29 @@ jobs:
           retention-days: 30
 
       - name: Publish RajPaper.apk to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: RajPaper Archive Android APK (Latest)
-          body: |
-            Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
-
-            - 100% in-app native Android PDF engine (`PdfRenderer` + streaming downloader with live progress bar — zero external browser redirects)
-            - Built-in **Saved & Offline PDFs** tab (downloaded papers stay inside RajPaper, open offline in 0ms, and save a copy to `Downloads/RajPaper`)
-            - Custom royal navy & gold **RP** logo across app icon, adaptive icon, splash screen, header & top notifications
-            - Mobile bottom navigation (**All**, **RPSC**, **RSSB**, **Saved**, **Alerts**) + hardware back button handling
-            - Direct standalone live sync from official RSSB/RPSC feeds with alerts & 6-hour auto-check
-          files: RajPaper.apk
-          prerelease: false
-          make_latest: true
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES=$(cat <<'EOF'
+          Automated Android APK build for **RajPaper Archive** (RPSC & RSSB Master Question Papers + Final Answer Keys).
+
+          - 100% in-app native Android PDF engine (`PdfRenderer` + streaming viewer with live progress bar)
+          - Zero permanent phone storage bloat (volatile temp cache cleared on viewer close + online bookmarks in **Saved**)
+          - Fast 24x7 RSSB GitHub Releases cloud mirror (`pdf-mirror-rssb`) with instant fallback to official servers
+          - Custom royal navy & gold **RP** logo across app icon, adaptive icon, splash screen, header & top notifications
+          - Top-left hamburger menu (About, Disclaimer, Terms & Conditions, Privacy Policy, Official Sources, Contact & Cache)
+          - Mobile bottom navigation (**All**, **RPSC**, **RSSB**, **Saved**, **Alerts**) + hardware back button handling
+          EOF
+          )
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest RajPaper.apk --clobber
+            gh release edit latest \
+              --title "RajPaper Archive Android APK (Latest)" \
+              --notes "$NOTES" \
+              --latest
+          else
+            gh release create latest RajPaper.apk \
+              --title "RajPaper Archive Android APK (Latest)" \
+              --notes "$NOTES" \
+              --latest
+          fi
